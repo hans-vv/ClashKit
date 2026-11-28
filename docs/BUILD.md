@@ -161,8 +161,12 @@ dist\ClashKit-Portable-<版本>.zip     便携版
 | 触发 | 做什么 |
 |---|---|
 | push `main` / PR | 编译主程序，上传 artifact `ClashKit-exe-<版本>` |
-| push tag `v*` | 额外下载内核 → 打包安装包 → 上传 artifact → **附加到对应 Release**（`gh release upload --clobber`） |
+| push tag `v*` | 额外下载内核 → 打包安装包 → 上传 artifact `ClashKit-Setup-<版本>` |
 | 手动 | Actions 页面 → Run workflow |
+
+**分工**：CI 只负责「编译 + 打包 + 存 artifact」，**不碰 Release**。
+Release 资产由本地 `scripts/release.ps1 -Publish` 上传——避免两处同时写入导致同名资产互相覆盖，
+而且 CI 用的 geo 数据版本与本地不同（体积/SHA 会与发布说明对不上）。
 
 所以即使本地没环境，也能在 GitHub 上拿到 exe：
 **Actions → 选一次运行 → 底部 Artifacts**，或者直接去 **Releases**。

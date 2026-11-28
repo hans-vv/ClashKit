@@ -24,7 +24,10 @@ param(
     [string]$Proxy = ''
 )
 
-$ErrorActionPreference = 'Stop'
+# 用 Continue 而不是 Stop：git 在 Windows 上会往 stderr 写换行符警告
+# （warning: LF will be replaced by CRLF），Stop 会把它当成致命错误。
+# 关键步骤都有显式的 $LASTEXITCODE 检查或 throw，不会静默失败。
+$ErrorActionPreference = 'Continue'
 
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -138,7 +141,7 @@ function Publish-Release([string]$ver, [string]$tag, [string]$setup, [string]$zi
         $code = Invoke-GhApi -Url "$api/releases/tags/$tag" -HeadersFile $hdr -OutFile $out
         $relId = $null
         if ($code -eq 200) {
-            $relId = (Get-Content $out -Raw | ConvertFrom-Json).id
+            $relId = (Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json).id
             Write-Host ("Release {0} 已存在（id={1}），只补传缺失资产" -f $tag, $relId) -ForegroundColor Yellow
         }
 
@@ -151,8 +154,8 @@ function Publish-Release([string]$ver, [string]$tag, [string]$setup, [string]$zi
             [IO.File]::WriteAllText($jf, $json, (New-Object System.Text.UTF8Encoding($false)))
 
             $code = Invoke-GhApi -Method POST -Url "$api/releases" -HeadersFile $hdr -DataFile $jf -ContentType 'application/json' -OutFile $out
-            if ($code -ne 201) { throw ("创建 Release 失败（HTTP {0}）：{1}" -f $code, (Get-Content $out -Raw)) }
-            $relId = (Get-Content $out -Raw | ConvertFrom-Json).id
+            if ($code -ne 201) { throw ("创建 Release 失败（HTTP {0}）：{1}" -f $code, (Get-Content $out -Raw -Encoding UTF8)) }
+            $relId = (Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json).id
             Write-Host ("已创建 Release {0}（id={1}）" -f $tag, $relId) -ForegroundColor Green
         }
 
@@ -160,7 +163,7 @@ function Publish-Release([string]$ver, [string]$tag, [string]$setup, [string]$zi
         $existing = @()
         $code = Invoke-GhApi -Url "$api/releases/$relId/assets" -HeadersFile $hdr -OutFile $out
         if ($code -eq 200) {
-            $existing = @((Get-Content $out -Raw | ConvertFrom-Json) | ForEach-Object { $_.name })
+            $existing = @((Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json) | ForEach-Object { $_.name })
         }
 
         # 4. 上传
@@ -176,10 +179,20 @@ function Publish-Release([string]$ver, [string]$tag, [string]$setup, [string]$zi
                 -Url "https://uploads.github.com/repos/$slug/releases/$relId/assets?name=$name" `
                 -HeadersFile $hdr -DataFile $f -ContentType 'application/octet-stream' -OutFile $out
             if ($code -eq 201) {
-                $u = Get-Content $out -Raw | ConvertFrom-Json
+                $u = Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json
                 Write-Host ("   OK  {0:N1} MB  {1}" -f ($u.size / 1MB), $u.browser_download_url) -ForegroundColor Green
             } else {
-                Write-Host ("   失败：HTTP {0}  {1}" -f $code, (Get-Content $out -Raw)) -ForegroundColor Red
+                # 可能是同名资产已存在（并发上传/重跑），确认一次再决定是否算失败
+                $chk = Join-Path $env:TEMP 'ck-gh-assets.json'
+                $c2 = Invoke-GhApi -Url "$api/releases/$relId/assets" -HeadersFile $hdr -OutFile $chk
+                $names = @()
+                if ($c2 -eq 200) { $names = @((Get-Content $chk -Raw -Encoding UTF8 | ConvertFrom-Json) | ForEach-Object { $_.name }) }
+                Remove-Item $chk -Force -ErrorAction SilentlyContinue
+                if ($names -contains $name) {
+                    Write-Host ("   已存在（跳过）：{0}" -f $name) -ForegroundColor Yellow
+                } else {
+                    Write-Host ("   失败：HTTP {0}  {1}" -f $code, (Get-Content $out -Raw -Encoding UTF8)) -ForegroundColor Red
+                }
             }
         }
 
