@@ -57,9 +57,21 @@ if ($missing) {
 # ---------------------------------------------------------------- 3. 编译卸载器
 Write-Host '编译 installer\Uninstaller.cs …' -ForegroundColor Cyan
 $uninstExe = Join-Path $build 'Uninstaller.exe'
-& $csc /nologo /target:winexe /out:$uninstExe /optimize+ /win32icon:"$root\src\app.ico" `
-    /reference:System.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
-    "$root\installer\Uninstaller.cs"
+$iconArg = '/win32icon:' + (Join-Path $root 'src\app.ico')
+
+# 用参数数组传给 csc：PowerShell 5.1 / 7 行为一致，避免 "/resource:"x",payload" 这类写法在 pwsh 7 下不展开
+$uninstArgs = @(
+    '/nologo'
+    '/target:winexe'
+    ('/out:' + $uninstExe)
+    '/optimize+'
+    $iconArg
+    '/reference:System.dll'
+    '/reference:System.Windows.Forms.dll'
+    '/reference:System.Drawing.dll'
+    (Join-Path $root 'installer\Uninstaller.cs')
+)
+& $csc $uninstArgs
 if ($LASTEXITCODE -ne 0) { throw '卸载器编译失败' }
 
 # ---------------------------------------------------------------- 4. 生成版本信息
@@ -105,11 +117,22 @@ Write-Host '编译 installer\Setup.cs（内嵌 payload）…' -ForegroundColor C
 $setup = Join-Path $dist ("ClashKit-Setup-{0}.exe" -f $Version)
 if (Test-Path $setup) { Remove-Item $setup -Force }
 
-& $csc /nologo /target:winexe /out:$setup /optimize+ /win32icon:"$root\src\app.ico" `
-    /resource:"$zip",payload `
-    /reference:System.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
-    /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll `
-    "$root\installer\Setup.cs" "$root\installer\Shortcut.cs" "$buildInfo"
+& $csc @(
+    '/nologo'
+    '/target:winexe'
+    ('/out:' + $setup)
+    '/optimize+'
+    $iconArg
+    ('/resource:' + $zip + ',payload')
+    '/reference:System.dll'
+    '/reference:System.Windows.Forms.dll'
+    '/reference:System.Drawing.dll'
+    '/reference:System.IO.Compression.dll'
+    '/reference:System.IO.Compression.FileSystem.dll'
+    (Join-Path $root 'installer\Setup.cs')
+    (Join-Path $root 'installer\Shortcut.cs')
+    $buildInfo
+)
 if ($LASTEXITCODE -ne 0) { throw '安装器编译失败' }
 
 Remove-Item $work -Recurse -Force
