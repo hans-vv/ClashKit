@@ -154,7 +154,20 @@ dist\ClashKit-Portable-<版本>.zip     便携版
 `dist/` 在 `.gitignore` 里，不进仓库（28MB 会明显拖慢 clone）。
 对外分发请把安装包传到 **GitHub Releases**。
 
-## 7. 常见坑
+## 7. CI（GitHub Actions）
+
+`.github/workflows/build.yml`：
+
+| 触发 | 做什么 |
+|---|---|
+| push `main` / PR | 编译主程序，上传 artifact `ClashKit-exe-<版本>` |
+| push tag `v*` | 额外下载内核 → 打包安装包 → 上传 artifact → **附加到对应 Release**（`gh release upload --clobber`） |
+| 手动 | Actions 页面 → Run workflow |
+
+所以即使本地没环境，也能在 GitHub 上拿到 exe：
+**Actions → 选一次运行 → 底部 Artifacts**，或者直接去 **Releases**。
+
+## 8. 常见坑
 
 **1. PowerShell 5.1 把无 BOM 的 .ps1 当 GBK 读**
 

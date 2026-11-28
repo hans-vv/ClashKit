@@ -4,6 +4,20 @@
 
 > 代理的开启/清理与进程生命周期严格绑定，**事件驱动、不轮询**。关掉程序约 140ms 内完成代理清理，对游戏无感。
 
+[![build](https://github.com/hans-vv/ClashKit/actions/workflows/build.yml/badge.svg)](https://github.com/hans-vv/ClashKit/actions/workflows/build.yml)
+
+## 下载（直接装，不用编译）
+
+**https://github.com/hans-vv/ClashKit/releases/latest**
+
+| 文件 | 说明 |
+|---|---|
+| `ClashKit-Setup-x.y.z.exe` | **安装包**，双击安装（当前用户、免管理员） |
+| `ClashKit-Portable-x.y.z.zip` | 便携版，解压即用 |
+
+> 安装包放在 **Releases** 页面，不在源码树里（28MB 不进 git，clone 更快）。
+> 只有源码、没有 exe 时，用上面的 Releases 链接，或到 **Actions** 页面下载构建产物。
+
 ![已停止](docs/images/ui-stopped.png)
 
 ## 特性

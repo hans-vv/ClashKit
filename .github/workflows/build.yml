@@ -1,0 +1,123 @@
+name: build
+
+# 什么时候跑：
+#   - push 到 main：编译 + 打包（产物存到 Actions artifacts）
+#   - push tag v*：额外把产物附加到对应的 GitHub Release
+#   - PR：只编译主程序，不做打包（省时间）
+#   - 手动触发：Actions 页面 Run workflow
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # ---------------------------------------------------------------- 编译主程序
+  build:
+    name: 编译 ClashKit.exe
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 读取版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "版本：$v"
+
+      - name: 编译
+        shell: pwsh
+        run: |
+          ./scripts/build.ps1
+          if (-not (Test-Path build/ClashKit.exe)) { throw '编译产物缺失' }
+
+      - name: 记录产物大小
+        shell: pwsh
+        run: |
+          $f = Get-Item build/ClashKit.exe
+          "ClashKit.exe = $([math]::Round($f.Length/1KB,1)) KB" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: 上传程序
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClashKit-exe-${{ steps.ver.outputs.version }}
+          path: build/ClashKit.exe
+          retention-days: 30
+
+  # ---------------------------------------------------------------- 打包安装包
+  package:
+    name: 打包安装包
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: 准备目录
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path build -Force | Out-Null
+
+      - name: 编译主程序
+        shell: pwsh
+        run: ./scripts/build.ps1
+
+      - name: 下载内核与地理数据
+        shell: pwsh
+        run: ./scripts/fetch-core.ps1
+
+      - name: 打包
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+
+      - name: 校验产物
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $setup = "dist/ClashKit-Setup-$v.exe"
+          if (-not (Test-Path $setup)) { throw "缺少安装包：$setup" }
+          Get-ChildItem dist | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize
+          "### 构建产物（v$v）" >> $env:GITHUB_STEP_SUMMARY
+          Get-ChildItem dist | ForEach-Object { "- $($_.Name) — $([math]::Round($_.Length/1MB,1)) MB" } >> $env:GITHUB_STEP_SUMMARY
+
+      - name: 上传安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClashKit-Setup-${{ steps.ver.outputs.version }}
+          path: dist/*
+          retention-days: 30
+
+      - name: 附加到 Release（tag 触发时）
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
+          Write-Host "标签：$tag"
+
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "ClashKit $tag" --notes "详见 CHANGELOG.md"
+          }
+
+          $files = Get-ChildItem dist -File | ForEach-Object { $_.FullName }
+          if (-not $files) { throw 'dist 里没有产物' }
+          gh release upload $tag $files --clobber
+          gh release view $tag

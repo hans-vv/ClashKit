@@ -32,6 +32,9 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 .\scripts\release.ps1 -Bump patch -Publish
 ```
 
+> CI：`.github/workflows/build.yml` 会在 push 时编译、tag 时打包并附加到 Release。
+> 本地发版与 CI 都能产包，两边用 `--clobber` 覆盖同名资产，不会冲突。
+
 ## 运行期事实
 
 | 项 | 值 |
