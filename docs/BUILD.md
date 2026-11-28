@@ -86,11 +86,21 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 ### 一键发布
 
 ```powershell
-# 升版本 + 打包 + 提交 + 打 tag + 推送 + 发布 Release（建 release + 上传两个资产）
+# 【一条命令发版】自动 +1 版本 -> 打包 -> 提交 -> tag -> 推送 -> 建 Release -> 上传资产
+.\scripts\release.ps1 -Bump patch -Publish
+
+# 只想升 minor / major
+.\scripts\release.ps1 -Bump minor -Publish
+.\scripts\release.ps1 -Bump major -Publish
+
+# 指定版本号（不自动递增）
 .\scripts\release.ps1 -Version 1.2.0 -Publish
 
-# 只发 Release（用当前版本，Release 已存在则只补传缺失资产）
+# 只发 Release（版本不变，Release 已存在则只补传缺失资产）
 .\scripts\release.ps1 -Publish
+
+# 先看会做什么，不改任何文件
+.\scripts\release.ps1 -Bump patch -Publish -DryRun
 
 # 只本地提交和打 tag，不推送、不发版
 .\scripts\release.ps1 -Version 1.2.0 -NoPush
@@ -98,6 +108,9 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 # 已经手动打过包，跳过打包
 .\scripts\release.ps1 -NoBuild
 ```
+
+`-Bump` 的规则：`patch` 1.1.0→1.1.1，`minor` 1.1.0→1.2.0，`major` 1.1.0→2.0.0。
+有 `[Unreleased]` 段落时会自动把它改成新版本号，否则插入一个带骨架的新段落。
 
 `-Publish` 做的事：
 

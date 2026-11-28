@@ -15,9 +15,12 @@
 [CmdletBinding()]
 param(
     [string]$Version = '',
+    [ValidateSet('patch', 'minor', 'major')]
+    [string]$Bump = '',
     [switch]$NoPush,
     [switch]$NoBuild,
     [switch]$Publish,
+    [switch]$DryRun,
     [string]$Proxy = ''
 )
 
@@ -190,26 +193,75 @@ function Publish-Release([string]$ver, [string]$tag, [string]$setup, [string]$zi
 }
 
 # ------------------------------------------------------------------ 1. 版本号
-if ($Version) {
-    if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号应形如 1.2.3（收到：$Version）" }
-    [IO.File]::WriteAllText($verFile, "$Version`n", (New-Object System.Text.UTF8Encoding($false)))
-    Write-Host ("已更新 VERSION -> {0}" -f $Version) -ForegroundColor Cyan
+if ($Version -and $Bump) { throw '不要同时指定 -Version 和 -Bump' }
 
-    $cl = Join-Path $root 'docs\CHANGELOG.md'
-    $text = [IO.File]::ReadAllText($cl, [Text.Encoding]::UTF8)
-    if ($text -notmatch ('## \[' + [regex]::Escape($Version) + '\]')) {
-        $entry = ("## [{0}] - {1}`n`n### 新增`n`n- （待补充）`n`n### 修复`n`n- （待补充）`n`n" -f `
-                  $Version, (Get-Date -Format 'yyyy-MM-dd'))
-        $idx = $text.IndexOf('## [')
-        if ($idx -ge 0) { $text = $text.Substring(0, $idx) + $entry + $text.Substring($idx) }
-        else { $text = $text.TrimEnd() + "`n`n" + $entry }
-        [IO.File]::WriteAllText($cl, $text, (New-Object Text.UTF8Encoding($false)))
-        Write-Host '已在 CHANGELOG 插入版本骨架（记得补内容）' -ForegroundColor Cyan
+function Step-Version([string]$target) {
+    $cur = (Get-Content $verFile -Raw).Trim()
+    $core = ($cur -split '-')[0]
+    $p = $core.Split('.')
+    $major = [int]$p[0]; $minor = [int]$p[1]; $patch = [int]$p[2]
+    switch ($target) {
+        'major' { return ("{0}.0.0" -f ($major + 1)) }
+        'minor' { return ("{0}.{1}.0" -f $major, ($minor + 1)) }
+        default { return ("{0}.{1}.{2}" -f $major, $minor, ($patch + 1)) }
     }
 }
 
-$ver = (Get-Content $verFile -Raw).Trim()
+if ($Bump) {
+    $Version = Step-Version $Bump
+    Write-Host ("按 {0} 递增版本：{1}" -f $Bump, $Version) -ForegroundColor Cyan
+}
+
+function Update-Changelog([string]$ver) {
+    $cl = Join-Path $root 'docs\CHANGELOG.md'
+    $text = [IO.File]::ReadAllText($cl, [Text.Encoding]::UTF8)
+    if ($text -match ('## \[' + [regex]::Escape($ver) + '\]')) { return }
+
+    $today = Get-Date -Format 'yyyy-MM-dd'
+
+    # 优先把 [Unreleased] 提升为正式版本
+    if ($text -match '## \[Unreleased\]') {
+        $text = $text -replace '## \[Unreleased\]', ("## [{0}] - {1}" -f $ver, $today)
+        [IO.File]::WriteAllText($cl, $text, (New-Object Text.UTF8Encoding($false)))
+        Write-Host ("CHANGELOG：[Unreleased] -> [{0}]" -f $ver) -ForegroundColor Cyan
+        return
+    }
+
+    $entry = ("## [{0}] - {1}`n`n### 新增`n`n- （待补充）`n`n### 修复`n`n- （待补充）`n`n" -f $ver, $today)
+    $idx = $text.IndexOf('## [')
+    if ($idx -ge 0) { $text = $text.Substring(0, $idx) + $entry + $text.Substring($idx) }
+    else { $text = $text.TrimEnd() + "`n`n" + $entry }
+    [IO.File]::WriteAllText($cl, $text, (New-Object Text.UTF8Encoding($false)))
+    Write-Host ("CHANGELOG：已插入 [{0}] 骨架（记得补内容）" -f $ver) -ForegroundColor Cyan
+}
+
+if ($Version) {
+    if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号应形如 1.2.3（收到：$Version）" }
+
+    if ($DryRun) {
+        Write-Host ("[DryRun] 将把 VERSION 改为 {0}，并更新 CHANGELOG" -f $Version) -ForegroundColor Yellow
+    } else {
+        [IO.File]::WriteAllText($verFile, "$Version`n", (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host ("已更新 VERSION -> {0}" -f $Version) -ForegroundColor Cyan
+        Update-Changelog $Version
+    }
+}
+
+$ver = if ($Version) { $Version } else { (Get-Content $verFile -Raw).Trim() }
 Write-Host ("当前版本：{0}" -f $ver) -ForegroundColor Cyan
+
+if ($DryRun) {
+    Write-Host ''
+    Write-Host '[DryRun] 将要执行：' -ForegroundColor Yellow
+    Write-Host ("  1. 打包  dist\ClashKit-Setup-{0}.exe + ClashKit-Portable-{0}.zip" -f $ver)
+    Write-Host ("  2. 提交  chore(release): v{0}" -f $ver)
+    Write-Host ("  3. 打 tag v{0}" -f $ver)
+    if ($NoPush) { Write-Host '  4. 推送  跳过（-NoPush）' } else { Write-Host "  4. 推送  origin main + v$ver" }
+    if ($Publish) { Write-Host '  5. 发布  创建/复用 GitHub Release 并上传两个资产' } else { Write-Host '  5. 发布  跳过（未指定 -Publish）' }
+    Write-Host ''
+    Write-Host '（DryRun：未做任何修改）' -ForegroundColor Yellow
+    return
+}
 
 # ------------------------------------------------------------------ 2. 打包
 if (-not $NoBuild) {

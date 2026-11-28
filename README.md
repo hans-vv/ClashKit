@@ -96,8 +96,10 @@ ClashKit/
 版本号唯一来源：仓库根目录 `VERSION`。产物输出到 `dist\`（已在 `.gitignore` 中）。
 
 ```powershell
-.\scripts\release.ps1 -Version 1.1.0 -Publish   # 升版本 + 打包 + 提交 + tag + 推送 + 发布 Release
-.\scripts\install-hooks.ps1                     # 安装钩子：版本变化时 commit 前自动打包
+# 一条命令发版：自动 +1 版本 -> 打包 -> 提交 -> tag -> 推送 -> Release + 上传资产
+.\scripts\release.ps1 -Bump patch -Publish
+
+.\scripts\install-hooks.ps1   # 可选：版本变化时 commit 前自动打包
 ```
 
 详见 [docs/BUILD.md](docs/BUILD.md)。
