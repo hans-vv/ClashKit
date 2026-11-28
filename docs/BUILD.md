@@ -1,0 +1,104 @@
+# 构建与测试
+
+本项目**不依赖 Visual Studio / .NET SDK**，只用 Windows 自带的 .NET Framework 编译器（`csc.exe`）。
+
+## 环境
+
+| 项 | 要求 |
+|---|---|
+| 系统 | Windows 10 / 11 x64 |
+| 编译器 | `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`（.NET Framework 4.x 自带） |
+| PowerShell | 5.1+（系统自带） |
+| 网络 | 仅首次准备内核时需要（下载 Mihomo + geodata） |
+
+## 1. 编译主程序
+
+```powershell
+.\scripts\build.ps1
+# 输出 build\ClashKit.exe
+```
+
+等价命令：
+
+```powershell
+csc /target:winexe /out:build\ClashKit.exe /optimize+ /win32icon:src\app.ico `
+    /reference:System.dll /reference:System.Core.dll `
+    /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
+    /reference:System.Web.Extensions.dll `
+    src\ClashKit.cs
+```
+
+> `System.Web.Extensions.dll` 用于 JSON 解析（`JavaScriptSerializer`），处理内核 API 的响应。
+
+## 2. 准备内核与地理数据
+
+```powershell
+.\scripts\fetch-core.ps1
+# 下载到 vendor\：mihomo.exe、geosite.dat、geoip.dat、Country.mmdb
+```
+
+版本固定在脚本里（当前 Mihomo `v1.19.34`，来自 MetaCubeX 官方 release）。
+GEOSITE 规则需要 `geosite.dat`，GEOIP 需要 `Country.mmdb` / `geoip.dat` —— 缺了规则会失效。
+
+## 3. 打包安装器
+
+```powershell
+.\scripts\build-installer.ps1
+# 输出 dist\ClashKit-Setup-1.0.0.exe（以及 dist\ClashKit-Portable-1.0.0.zip）
+```
+
+流程：编译卸载器 → 组装 `payload`（主程序 + 内核 + geodata + 卸载器）→ 压成 zip →
+用 `/resource:payload.zip,payload` 编进安装器 → 得到单文件 exe。
+
+安装器在运行时用 `ZipArchive` 直接从内嵌资源流解压，不落临时文件。
+
+## 4. 自检
+
+主程序自带 16 项自检（起停内核、API、分组/节点、代理开关两处状态、端口释放）：
+
+```powershell
+& "$env:LOCALAPPDATA\ClashKit\ClashKit.exe" --selftest
+Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
+```
+
+期望 `16 passed, 0 failed`。
+
+> 需要已导入可用订阅；没有订阅时 `生成运行配置` 会失败。
+
+## 5. 其他命令行
+
+| 参数 | 用途 |
+|---|---|
+| `--minimized` | 只留托盘启动 |
+| `--selftest` | 自检 |
+| `--import <url> [name]` | 导入订阅 |
+| `--import-file <path> [name]` | 从文件导入 |
+| `--update <file>` | 更新指定订阅 |
+| `--checkupdate` | 按设置检查一次（退出码 2 = 未执行/跳过） |
+| `--screenshot <png> [test|stopped]` | 渲染界面存图（调试） |
+| `--watch <pid>` | 看门狗（主程序自动拉起） |
+
+## 常见坑
+
+**1. PowerShell 5.1 把无 BOM 的 .ps1 当 GBK 读**
+
+仓库里的 `.ps1` 都保存为 **UTF-8 with BOM**。自己新增脚本时注意，否则中文注释会导致解析报错。
+
+**2. 中文引号会打断 PowerShell 解析**
+
+在 `pwsh` 命令里写中文时不要用 `“ ”`（PowerShell 视为字符串定界符），用 `「」` 或去掉。
+
+**3. 覆盖正在运行的程序文件**
+
+`ClashKit.exe` 运行中无法覆盖。构建脚本会先尝试删除，失败则提示先退出程序；
+安装器则会在解压前主动结束 `ClashKit.exe` / `mihomo.exe`。
+
+**4. 受限环境里写注册表/桌面失败**
+
+某些安全软件或受限会话会拒绝非系统进程写 `HKCU` 或桌面。
+安装器对注册表有 `reg.exe` 兜底；快捷方式失败只记录日志，不影响安装本身。
+
+**5. 端口占用**
+
+默认 `7890`（混合代理）与 `19090`（内核 API）。若被 Clash for Windows 占用，
+程序会明确报错而不是把系统代理指向别人的内核。可在 `settings.ini` 改 `ProxyPort` / `ApiPort`。

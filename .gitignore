@@ -1,0 +1,31 @@
+# 构建产物
+/build/
+/dist/
+/dl/
+
+# 内核与地理数据（体积大，用 scripts/fetch-core.ps1 获取）
+/vendor/
+mihomo.exe
+clash-win64.exe
+geosite.dat
+geoip.dat
+*.mmdb
+
+# 可执行与压缩包
+*.exe
+*.zip
+*.7z
+!src/app.ico
+
+# 日志与运行数据
+*.log
+/testhome/
+*.pid
+runtime.yaml
+
+# IDE
+.vs/
+.idea/
+*.suo
+*.user
+*.DotSettings.user

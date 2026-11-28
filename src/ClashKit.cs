@@ -1,0 +1,3005 @@
+// ClashKit - Clash 内核 + 系统代理管理器（带图形界面）
+// 设计目标：代理的开启/清理与进程生命周期严格绑定，退出即清理，不依赖轮询。
+//
+// 运行模式：
+//   ClashKit.exe                     正常启动：托盘 + 主界面
+//   ClashKit.exe --minimized         启动后只留托盘
+//   ClashKit.exe --watch <pid>       看门狗：父进程一死，立刻清代理并收尸
+//   ClashKit.exe --selftest          自检：跑一遍完整流程并写日志
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace ClashKit
+{
+    // ================================================================== 路径
+
+    internal static class Paths
+    {
+        public static readonly string BaseDir = ResolveBaseDir();
+        public static readonly string ClashHome = ResolveClashHome();
+
+        private static string ResolveBaseDir()
+        {
+            string env = Environment.GetEnvironmentVariable("CLASHKIT_HOME");
+            if (!string.IsNullOrEmpty(env)) return env;
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClashKit");
+        }
+
+        private static string ResolveClashHome()
+        {
+            string env = Environment.GetEnvironmentVariable("CLASHKIT_CLASH_HOME");
+            if (!string.IsNullOrEmpty(env)) return env;
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "clash");
+        }
+
+        public static string RuntimeConfig { get { return Path.Combine(BaseDir, "runtime.yaml"); } }
+        public static string CoreLog { get { return Path.Combine(BaseDir, "core.log"); } }
+        public static string AppLog { get { return Path.Combine(BaseDir, "clashkit.log"); } }
+        public static string CorePid { get { return Path.Combine(BaseDir, "core.pid"); } }
+        public static string SelfTestLog { get { return Path.Combine(BaseDir, "selftest.log"); } }
+
+        public static void Ensure() { Directory.CreateDirectory(BaseDir); }
+    }
+
+    // ================================================================== 日志
+
+    internal static class Log
+    {
+        private static readonly object Gate = new object();
+        private static readonly List<string> Buffer = new List<string>();
+        private const int MaxBuffer = 600;
+
+        public static void Write(string msg)
+        {
+            string line = DateTime.Now.ToString("HH:mm:ss.fff") + "  " + msg;
+            try
+            {
+                lock (Gate)
+                {
+                    Buffer.Add(line);
+                    if (Buffer.Count > MaxBuffer) Buffer.RemoveRange(0, Buffer.Count - MaxBuffer);
+                }
+                Paths.Ensure();
+                File.AppendAllText(Paths.AppLog,
+                    DateTime.Now.ToString("yyyy-MM-dd ") + line + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        public static string[] Snapshot()
+        {
+            lock (Gate) { return Buffer.ToArray(); }
+        }
+    }
+
+    internal static class CoreLogBuffer
+    {
+        private static readonly object Gate = new object();
+        private static readonly List<string> Buffer = new List<string>();
+        private const int MaxBuffer = 400;
+
+        public static void Add(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            lock (Gate)
+            {
+                Buffer.Add(line);
+                if (Buffer.Count > MaxBuffer) Buffer.RemoveRange(0, Buffer.Count - MaxBuffer);
+            }
+        }
+
+        public static string[] Snapshot()
+        {
+            lock (Gate) { return Buffer.ToArray(); }
+        }
+
+        public static void Clear() { lock (Gate) { Buffer.Clear(); } }
+    }
+
+    // ================================================================== 设置
+
+    internal static class Settings
+    {
+        private static Dictionary<string, string> _map = Load();
+
+        private static Dictionary<string, string> Load()
+        {
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                string f = Path.Combine(Paths.BaseDir, "settings.ini");
+                if (!File.Exists(f)) return map;
+                foreach (string raw in File.ReadAllLines(f, Encoding.UTF8))
+                {
+                    string line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
+                    int i = line.IndexOf('=');
+                    if (i <= 0) continue;
+                    map[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim();
+                }
+            }
+            catch { }
+            return map;
+        }
+
+        public static void Reload() { _map = Load(); }
+
+        public static string Get(string key, string def)
+        {
+            string v;
+            if (_map.TryGetValue(key, out v) && !string.IsNullOrEmpty(v)) return v;
+            return def;
+        }
+
+        public static int GetInt(string key, int def)
+        {
+            int n;
+            if (int.TryParse(Get(key, ""), out n)) return n;
+            return def;
+        }
+
+        public static void Set(string key, string value)
+        {
+            _map[key] = value ?? "";
+            Persist();
+        }
+
+        private static void Persist()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                foreach (KeyValuePair<string, string> kv in _map) sb.AppendLine(kv.Key + "=" + kv.Value);
+                Paths.Ensure();
+                File.WriteAllText(Path.Combine(Paths.BaseDir, "settings.ini"), sb.ToString(), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+    }
+
+    // ================================================================== 系统代理
+
+    internal static class SystemProxy
+    {
+        private const string Key = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        private const string ConnKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
+        private const string DefaultBypass =
+            "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
+
+        [DllImport("wininet.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        private static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
+
+        private static void Notify()
+        {
+            InternetSetOption(IntPtr.Zero, 39, IntPtr.Zero, 0); // SETTINGS_CHANGED
+            InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0); // REFRESH
+        }
+
+        public static int ProxyEnable
+        {
+            get
+            {
+                try
+                {
+                    using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Key))
+                    {
+                        object v = k == null ? null : k.GetValue("ProxyEnable");
+                        return v == null ? 0 : Convert.ToInt32(v);
+                    }
+                }
+                catch { return 0; }
+            }
+        }
+
+        public static bool On { get { return ProxyEnable == 1; } }
+
+        public static bool PerConnOn()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(ConnKey))
+                {
+                    byte[] b = k == null ? null : k.GetValue("DefaultConnectionSettings") as byte[];
+                    if (b == null || b.Length < 12) return false;
+                    return (BitConverter.ToInt32(b, 8) & 1) != 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        private static void SetPerConn(bool on)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(ConnKey, true))
+                {
+                    if (k == null) return;
+                    byte[] b = k.GetValue("DefaultConnectionSettings") as byte[];
+                    if (b == null || b.Length < 16) return;
+                    int flags = BitConverter.ToInt32(b, 8);
+                    int counter = BitConverter.ToInt32(b, 4);
+                    int newFlags = on ? (flags | 1) : (flags & ~1);
+                    Array.Copy(BitConverter.GetBytes(newFlags), 0, b, 8, 4);
+                    Array.Copy(BitConverter.GetBytes(counter + 1), 0, b, 4, 4);
+                    k.SetValue("DefaultConnectionSettings", b, RegistryValueKind.Binary);
+                }
+            }
+            catch { }
+        }
+
+        public static void Enable(int port)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Key, true))
+                {
+                    if (k != null)
+                    {
+                        k.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
+                        k.SetValue("ProxyServer", "127.0.0.1:" + port, RegistryValueKind.String);
+                        string ov = k.GetValue("ProxyOverride") as string;
+                        if (string.IsNullOrEmpty(ov)) k.SetValue("ProxyOverride", DefaultBypass, RegistryValueKind.String);
+                    }
+                }
+            }
+            catch { }
+            SetPerConn(true);
+            Notify();
+            bool ok = ProxyEnable == 1 && PerConnOn();
+            Log.Write(ok ? "系统代理已开启 -> 127.0.0.1:" + port
+                         : "系统代理开启可能未完全生效");
+        }
+
+        public static void Disable()
+        {
+            // 顺序很重要（实测结论）：
+            //   1. 先关总开关 ProxyEnable=0
+            //   2. 立刻通知 WinINET —— 各程序按“无代理”刷新，但系统会把 perConn 的 bit0 写回 1
+            //   3. 等它写完，再清 perConn 的 bit0，且**不再通知**，否则又会被写回
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Key, true))
+                {
+                    if (k != null) k.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+
+            Notify();
+            Thread.Sleep(350);
+
+            for (int i = 0; i < 3; i++)
+            {
+                SetPerConn(false);
+                Thread.Sleep(120);
+                if (!PerConnOn()) break;
+            }
+
+            bool ok = ProxyEnable == 0 && !PerConnOn();
+            Log.Write(ok ? "系统代理已关闭" : "系统代理关闭可能未完全生效");
+        }
+    }
+
+    // ================================================================== 订阅管理
+
+    internal static class ProfileStore
+    {
+        public static string Dir { get { return Path.Combine(Paths.BaseDir, "profiles"); } }
+
+        public static void EnsureDir() { Directory.CreateDirectory(Dir); }
+
+        public static string ActiveProfile()
+        {
+            string name = Settings.Get("Profile", null);
+            if (string.IsNullOrEmpty(name)) return null;
+            string p = Path.Combine(Dir, name);
+            return File.Exists(p) ? p : null;
+        }
+
+        public static string ActiveName() { return Settings.Get("Profile", null); }
+
+        public static void SetActive(string fileName) { Settings.Set("Profile", fileName); }
+
+        public static List<KeyValuePair<string, DateTime>> List()
+        {
+            List<KeyValuePair<string, DateTime>> list = new List<KeyValuePair<string, DateTime>>();
+            try
+            {
+                EnsureDir();
+                foreach (string f in Directory.GetFiles(Dir, "*.yml"))
+                {
+                    list.Add(new KeyValuePair<string, DateTime>(Path.GetFileName(f), File.GetLastWriteTime(f)));
+                }
+                list.Sort(delegate(KeyValuePair<string, DateTime> a, KeyValuePair<string, DateTime> b)
+                {
+                    return b.Value.CompareTo(a.Value);
+                });
+            }
+            catch { }
+            return list;
+        }
+
+        public static void Delete(string fileName)
+        {
+            try
+            {
+                string p = Path.Combine(Dir, fileName);
+                if (File.Exists(p)) File.Delete(p);
+                try { if (File.Exists(p + ".name")) File.Delete(p + ".name"); } catch { }
+                if (string.Equals(ActiveName(), fileName, StringComparison.OrdinalIgnoreCase))
+                    Settings.Set("Profile", "");
+            }
+            catch { }
+        }
+    }
+
+    internal static class SubscriptionImporter
+    {
+        private static string Download(string url, out string message)
+        {
+            message = "";
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.UserAgent = "clash.meta/1.18.0";
+                req.Timeout = 20000;
+                req.ReadWriteTimeout = 20000;
+                req.Proxy = null;
+                req.AllowAutoRedirect = true;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    string text = sr.ReadToEnd();
+                    if (text == null || text.Length < 100) { message = "内容太短，可能不是订阅"; return null; }
+                    if (text.IndexOf("proxies:", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        text.IndexOf("proxy-providers:", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        message = "内容不像 Clash 配置（缺少 proxies: 段）";
+                        return null;
+                    }
+                    return text;
+                }
+            }
+            catch (Exception ex)
+            {
+                message = "下载失败：" + ex.Message;
+                return null;
+            }
+        }
+
+        public static string GetUrl(string fileName)
+        {
+            try
+            {
+                string side = Path.Combine(ProfileStore.Dir, fileName + ".url");
+                if (File.Exists(side))
+                {
+                    string u = File.ReadAllText(side, Encoding.UTF8).Trim();
+                    if (u.Length > 0) return u;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static string Import(string url, string note, out string message)
+        {
+            message = "";
+            url = (url ?? "").Trim();
+            if (url.Length == 0) { message = "订阅地址为空"; return null; }
+            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                message = "只支持 http/https 地址";
+                return null;
+            }
+
+            string text = Download(url, out message);
+            if (text == null) return null;
+
+            try
+            {
+                ProfileStore.EnsureDir();
+                string fileName = "sub-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".yml";
+                string path = Path.Combine(ProfileStore.Dir, fileName);
+                File.WriteAllText(path, text, new UTF8Encoding(false));
+
+                string display = note == null ? "" : note.Trim();
+                if (display.Length == 0)
+                {
+                    try { display = new Uri(url).Host; } catch { display = "订阅"; }
+                }
+                try { File.WriteAllText(path + ".name", display, new UTF8Encoding(false)); } catch { }
+                try { File.WriteAllText(path + ".url", url, new UTF8Encoding(false)); } catch { }
+
+                ProfileStore.SetActive(fileName);
+                message = "导入成功：" + display;
+                Log.Write("导入订阅成功 " + url + " -> " + fileName);
+                return path;
+            }
+            catch (Exception ex)
+            {
+                message = "保存失败：" + ex.Message;
+                return null;
+            }
+        }
+
+        // 用记录下来的地址重新下载，覆盖原文件
+        // 从本地文件导入（浏览器下载的 yml / 从 CFW 导出的配置都行）
+        public static string ImportFile(string localPath, string note, out string message)
+        {
+            message = "";
+            try
+            {
+                localPath = (localPath ?? "").Trim().Trim('"');
+                if (!File.Exists(localPath)) { message = "文件不存在：" + localPath; return null; }
+
+                string text = File.ReadAllText(localPath, Encoding.UTF8);
+                if (text == null || text.Length < 50) { message = "文件内容太短，可能不是配置"; return null; }
+                if (text.IndexOf("proxies:", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    text.IndexOf("proxy-providers:", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    message = "文件不像 Clash 配置（缺少 proxies: 段）";
+                    return null;
+                }
+
+                ProfileStore.EnsureDir();
+                string fileName = "file-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".yml";
+                string path = Path.Combine(ProfileStore.Dir, fileName);
+                File.WriteAllText(path, text, new UTF8Encoding(false));
+
+                string display = note == null ? "" : note.Trim();
+                if (display.Length == 0) display = Path.GetFileNameWithoutExtension(localPath);
+                try { File.WriteAllText(path + ".name", display, new UTF8Encoding(false)); } catch { }
+
+                ProfileStore.SetActive(fileName);
+                message = "已从文件导入：" + display;
+                Log.Write("从文件导入配置 " + localPath + " -> " + fileName);
+                return path;
+            }
+            catch (Exception ex)
+            {
+                message = "导入失败：" + ex.Message;
+                return null;
+            }
+        }
+
+        public static bool Update(string fileName, out string message)
+        {
+            message = "";
+            string url = GetUrl(fileName);
+            if (string.IsNullOrEmpty(url)) { message = "这条订阅没有记录地址，无法更新"; return false; }
+
+            string text = Download(url, out message);
+            if (text == null) return false;
+
+            try
+            {
+                string path = Path.Combine(ProfileStore.Dir, fileName);
+                if (File.Exists(path))
+                {
+                    try { File.Copy(path, path + ".bak", true); } catch { }
+                }
+                File.WriteAllText(path, text, new UTF8Encoding(false));
+                File.SetLastWriteTime(path, DateTime.Now);
+                message = "已更新：" + DisplayName(fileName);
+                Log.Write("订阅已更新 " + url);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                message = "保存失败：" + ex.Message;
+                return false;
+            }
+        }
+
+        public static string DisplayName(string fileName)
+        {
+            try
+            {
+                string side = Path.Combine(ProfileStore.Dir, fileName + ".name");
+                if (File.Exists(side))
+                {
+                    string n = File.ReadAllText(side, Encoding.UTF8).Trim();
+                    if (n.Length > 0) return n;
+                }
+            }
+            catch { }
+            return fileName;
+        }
+    }
+
+    // ================================================================== 运行配置
+
+    internal static class ConfigBuilder
+    {
+        private static readonly string[] OverrideKeys = new string[]
+        {
+            "port", "socks-port", "redir-port", "tproxy-port", "mixed-port",
+            "allow-lan", "external-controller", "secret", "mode", "log-level",
+            "interface-name", "routing-mark", "authentication", "bind-address"
+        };
+
+        public static string PickProfile()
+        {
+            string dir = Path.Combine(Paths.ClashHome, "profiles");
+            if (!Directory.Exists(dir)) return null;
+
+            try
+            {
+                string listFile = Path.Combine(dir, "list.yml");
+                if (File.Exists(listFile))
+                {
+                    string[] lines = File.ReadAllLines(listFile, Encoding.UTF8);
+                    int index = 0;
+                    List<string> files = new List<string>();
+                    foreach (string raw in lines)
+                    {
+                        string t = raw.Trim();
+                        if (t.StartsWith("index:")) int.TryParse(t.Substring(6).Trim(), out index);
+                        if (t.StartsWith("- time:")) files.Add(t.Substring(7).Trim().Trim('\'', '"'));
+                    }
+                    if (files.Count > 0)
+                    {
+                        if (index < 0 || index >= files.Count) index = 0;
+                        string cand = Path.Combine(dir, files[index]);
+                        if (File.Exists(cand)) return cand;
+                    }
+                }
+            }
+            catch { }
+
+            string best = null;
+            long bestLen = -1;
+            try
+            {
+                foreach (string f in Directory.GetFiles(dir, "*.yml"))
+                {
+                    string name = Path.GetFileNameWithoutExtension(f);
+                    long n;
+                    if (!long.TryParse(name, out n)) continue;
+                    long len = new FileInfo(f).Length;
+                    if (len > bestLen) { bestLen = len; best = f; }
+                }
+            }
+            catch { }
+            return best;
+        }
+
+        // 老内核（Clash Premium 2022）不认 Mihomo 的两种写法：
+        //   hosts: { domain: [ip1, ip2] }
+        //   dns.nameserver-policy: { domain: [doh1, doh2] }
+        // 这里把这类「标量位置写成序列」的条目降级成取第一个值，其余原样保留。
+        private static List<string> NormalizeYaml(string[] lines)
+        {
+            List<string> outp = new List<string>();
+            int i = 0;
+            while (i < lines.Length)
+            {
+                string line = lines[i];
+                string trimmed = line.TrimStart();
+                int indent = line.Length - trimmed.Length;
+
+                bool isTarget =
+                    (indent == 0 && trimmed.StartsWith("hosts:", StringComparison.Ordinal)) ||
+                    (indent == 2 && trimmed.StartsWith("nameserver-policy:", StringComparison.Ordinal));
+
+                outp.Add(line);
+                i++;
+                if (!isTarget) continue;
+
+                int blockIndent = indent;
+                while (i < lines.Length)
+                {
+                    string l = lines[i];
+                    string t = l.TrimStart();
+                    int ind = l.Length - t.Length;
+
+                    if (t.Length > 0 && ind <= blockIndent) break;   // 块结束
+
+                    if (t.EndsWith(":") && t.Length > 1)
+                    {
+                        int entryIndent = ind;
+                        int j = i + 1;
+                        bool hasSeq = false;
+                        List<string> items = new List<string>();
+                        while (j < lines.Length)
+                        {
+                            string l2 = lines[j];
+                            string t2 = l2.TrimStart();
+                            if (t2.Length == 0) { j++; continue; }
+                            int ind2 = l2.Length - t2.Length;
+                            if (ind2 <= entryIndent) break;
+                            if (t2.StartsWith("- "))
+                            {
+                                hasSeq = true;
+                                items.Add(t2.Substring(2).Trim().Trim('\'', '"'));
+                                j++;
+                                continue;
+                            }
+                            hasSeq = false;
+                            break;
+                        }
+                        if (hasSeq && items.Count > 0)
+                        {
+                            outp.Add(l.TrimEnd() + " " + items[0]);
+                            i = j;
+                            continue;
+                        }
+                    }
+
+                    outp.Add(l);
+                    i++;
+                }
+            }
+            return outp;
+        }
+
+        public static string Build(int proxyPort, int apiPort)
+        {
+            string profile = ProfileStore.ActiveProfile();
+            string source = "ClashKit 导入";
+            if (profile == null)
+            {
+                profile = PickProfile();
+                source = "Clash for Windows";
+            }
+            if (profile == null) throw new Exception("找不到 Clash 订阅配置，请先在「导入订阅」里导入一个地址");
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("# generated by ClashKit at " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("# source profile: " + Path.GetFileName(profile));
+            sb.AppendLine("mixed-port: " + proxyPort);
+            sb.AppendLine("allow-lan: false");
+            sb.AppendLine("mode: rule");
+            sb.AppendLine("log-level: info");
+            sb.AppendLine("external-controller: 127.0.0.1:" + apiPort);
+            sb.AppendLine("secret: \"\"");
+
+            List<string> normalized = NormalizeYaml(File.ReadAllLines(profile, Encoding.UTF8));
+            foreach (string line in normalized)
+            {
+                bool skip = false;
+                foreach (string key in OverrideKeys)
+                {
+                    if (line.StartsWith(key + ":", StringComparison.Ordinal)) { skip = true; break; }
+                }
+                if (!skip) sb.AppendLine(line);
+            }
+
+            Paths.Ensure();
+            File.WriteAllText(Paths.RuntimeConfig, sb.ToString(), new UTF8Encoding(false));
+            Log.Write("已生成运行配置（来源 " + source + " / " + Path.GetFileName(profile) + "）");
+            return Paths.RuntimeConfig;
+        }
+    }
+
+    // ================================================================== 内核 API
+
+    internal static class ClashApi
+    {
+        public static int Port = 19090;
+
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+
+        public static string BaseUrl { get { return "http://127.0.0.1:" + Port; } }
+
+        public static Dictionary<string, object> Get(string path, int timeoutMs)
+        {
+            return Request("GET", path, null, timeoutMs);
+        }
+
+        public static Dictionary<string, object> Request(string method, string path, string body, int timeoutMs)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(BaseUrl + path);
+            req.Method = method;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.Proxy = null;
+            if (body != null)
+            {
+                req.ContentType = "application/json";
+                byte[] data = Encoding.UTF8.GetBytes(body);
+                req.ContentLength = data.Length;
+                using (Stream s = req.GetRequestStream()) s.Write(data, 0, data.Length);
+            }
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                string text = sr.ReadToEnd();
+                if (string.IsNullOrEmpty(text)) return new Dictionary<string, object>();
+                object parsed = Json.DeserializeObject(text);
+                Dictionary<string, object> d = parsed as Dictionary<string, object>;
+                return d ?? new Dictionary<string, object>();
+            }
+        }
+
+        public static bool Ping(int timeoutMs)
+        {
+            try { Get("/configs", timeoutMs); return true; }
+            catch { return false; }
+        }
+
+        // 取所有可选择的组（Selector / URLTest / Fallback / LoadBalance）
+        public static List<string> GetGroups()
+        {
+            List<string> groups = new List<string>();
+            try
+            {
+                Dictionary<string, object> root = Get("/proxies", 2500);
+                object proxiesObj;
+                if (!root.TryGetValue("proxies", out proxiesObj)) return groups;
+                Dictionary<string, object> proxies = proxiesObj as Dictionary<string, object>;
+                if (proxies == null) return groups;
+
+                foreach (KeyValuePair<string, object> kv in proxies)
+                {
+                    Dictionary<string, object> p = kv.Value as Dictionary<string, object>;
+                    if (p == null) continue;
+                    object type;
+                    if (!p.TryGetValue("type", out type)) continue;
+                    string t = Convert.ToString(type);
+                    if (t == "Selector" || t == "URLTest" || t == "Fallback" || t == "LoadBalance")
+                        groups.Add(kv.Key);
+                }
+            }
+            catch { }
+            return groups;
+        }
+
+        public static string GetNow(string group)
+        {
+            try
+            {
+                Dictionary<string, object> root = Get("/proxies", 2500);
+                object proxiesObj;
+                if (!root.TryGetValue("proxies", out proxiesObj)) return null;
+                Dictionary<string, object> proxies = proxiesObj as Dictionary<string, object>;
+                if (proxies == null) return null;
+                Dictionary<string, object> g = GetDict(proxies, group);
+                if (g == null) return null;
+                object now;
+                return g.TryGetValue("now", out now) ? Convert.ToString(now) : null;
+            }
+            catch { return null; }
+        }
+
+        public static List<string> GetNodes(string group)
+        {
+            List<string> nodes = new List<string>();
+            try
+            {
+                Dictionary<string, object> root = Get("/proxies", 2500);
+                object proxiesObj;
+                if (!root.TryGetValue("proxies", out proxiesObj)) return nodes;
+                Dictionary<string, object> proxies = proxiesObj as Dictionary<string, object>;
+                if (proxies == null) return nodes;
+                Dictionary<string, object> g = GetDict(proxies, group);
+                if (g == null) return nodes;
+                object all;
+                if (!g.TryGetValue("all", out all)) return nodes;
+                object[] arr = all as object[];
+                if (arr == null) return nodes;
+                foreach (object o in arr) nodes.Add(Convert.ToString(o));
+            }
+            catch { }
+            return nodes;
+        }
+
+        public static string GetMode()
+        {
+            try
+            {
+                Dictionary<string, object> cfg = Get("/configs", 2000);
+                object mode;
+                return cfg.TryGetValue("mode", out mode) ? Convert.ToString(mode) : null;
+            }
+            catch { return null; }
+        }
+
+        public static bool SetMode(string mode)
+        {
+            try
+            {
+                Request("PATCH", "/configs", "{\"mode\":\"" + mode + "\"}", 2500);
+                Log.Write("切换模式为 " + mode);
+                return true;
+            }
+            catch (Exception ex) { Log.Write("切换模式失败：" + ex.Message); return false; }
+        }
+
+        public static bool Select(string group, string node)
+        {
+            try
+            {
+                string body = "{\"name\":" + Quote(node) + "}";
+                Request("PUT", "/proxies/" + Uri.EscapeDataString(group), body, 3000);
+                Log.Write("切换节点 " + group + " -> " + node);
+                return true;
+            }
+            catch (Exception ex) { Log.Write("切换节点失败：" + ex.Message); return false; }
+        }
+
+        public static int TestDelay(string node)
+        {
+            string path = "/proxies/" + Uri.EscapeDataString(node) +
+                          "/delay?timeout=3000&url=" + Uri.EscapeDataString("http://www.gstatic.com/generate_204");
+            try
+            {
+                Dictionary<string, object> r = Get(path, 5000);
+                object d;
+                if (r.TryGetValue("delay", out d)) return Convert.ToInt32(d);
+            }
+            catch { }
+            return -1;
+        }
+
+        public static long[] GetTraffic()
+        {
+            try
+            {
+                Dictionary<string, object> r = Get("/connections", 1800);
+                long up = 0, down = 0;
+                object o;
+                if (r.TryGetValue("uploadTotal", out o)) up = Convert.ToInt64(o);
+                if (r.TryGetValue("downloadTotal", out o)) down = Convert.ToInt64(o);
+                return new long[] { up, down };
+            }
+            catch { return null; }
+        }
+
+        private static Dictionary<string, object> GetDict(Dictionary<string, object> d, string key)
+        {
+            object v;
+            if (!d.TryGetValue(key, out v)) return null;
+            return v as Dictionary<string, object>;
+        }
+
+        private static string Quote(string s)
+        {
+            return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+        }
+    }
+
+    // ================================================================== 分组同步
+
+    internal static class SelectionSync
+    {
+        private static List<KeyValuePair<string, string>> ReadSelections(string clashHome)
+        {
+            List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>();
+            try
+            {
+                string f = Path.Combine(clashHome, "profiles", "list.yml");
+                if (!File.Exists(f)) return list;
+                bool inSel = false;
+                string curName = null;
+                foreach (string raw in File.ReadAllLines(f, Encoding.UTF8))
+                {
+                    string trimmed = raw.Trim();
+                    if (trimmed == "selected:") { inSel = true; curName = null; continue; }
+                    if (!inSel) continue;
+                    if (trimmed.StartsWith("- name:")) curName = trimmed.Substring(7).Trim().Trim('\'', '"');
+                    else if (trimmed.StartsWith("now:") && curName != null)
+                    {
+                        list.Add(new KeyValuePair<string, string>(curName, trimmed.Substring(4).Trim().Trim('\'', '"')));
+                        curName = null;
+                    }
+                    else if (trimmed.Length > 0 && !trimmed.StartsWith("-")) inSel = false;
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        public static void Apply(string clashHome)
+        {
+            List<KeyValuePair<string, string>> sel = ReadSelections(clashHome);
+            if (sel.Count == 0) { Log.Write("没有需要同步的分组选择"); return; }
+            int ok = 0;
+            foreach (KeyValuePair<string, string> kv in sel)
+            {
+                if (ClashApi.Select(kv.Key, kv.Value)) ok++;
+            }
+            Log.Write("分组选择同步完成：" + ok + "/" + sel.Count);
+        }
+    }
+
+    // ================================================================== 内核进程
+
+    internal class CoreRunner
+    {
+        public int ProxyPort;
+        public int ApiPort;
+
+        private Process _proc;
+        private readonly object _gate = new object();
+        private bool _stopping;
+
+        public Action UnexpectedExit;
+
+        public CoreRunner()
+        {
+            ProxyPort = Settings.GetInt("ProxyPort", 7890);
+            ApiPort = Settings.GetInt("ApiPort", 19090);
+            ClashApi.Port = ApiPort;
+        }
+
+        public bool Running
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    try { return _proc != null && !_proc.HasExited; }
+                    catch { return false; }
+                }
+            }
+        }
+
+        private static bool CanWriteDir(string dir)
+        {
+            try
+            {
+                string f = Path.Combine(dir, ".ck_wtest");
+                File.WriteAllText(f, "1");
+                File.Delete(f);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static string ExeDirHome()
+        {
+            try
+            {
+                string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+                if (string.IsNullOrEmpty(exeDir)) return null;
+                string h = Path.Combine(exeDir, "home");
+                return Directory.Exists(h) ? h : null;
+            }
+            catch { return null; }
+        }
+
+        // 内核需要一个 -d 目录放 geo 数据：优先用安装目录旁的 home，其次用数据目录下的 home
+        public static string CoreHome
+        {
+            get
+            {
+                string exeHome = ExeDirHome();
+                if (exeHome != null && CanWriteDir(exeHome)) return exeHome;
+                return Path.Combine(Paths.BaseDir, "home");
+            }
+        }
+
+        // 缺什么 geo 文件就从安装目录 / CFW 目录补
+        private static void EnsureCoreHome()
+        {
+            string home = CoreHome;
+            try { Directory.CreateDirectory(home); } catch { }
+
+            string[] geoFiles = new string[]
+            {
+                "Country.mmdb", "country.mmdb", "Country-lite.mmdb",
+                "geosite.dat", "GeoSite.dat", "geoip.dat", "GeoIP.dat", "geoip.metadb"
+            };
+            string exeHome = ExeDirHome();
+
+            foreach (string name in geoFiles)
+            {
+                try
+                {
+                    string dst = Path.Combine(home, name);
+                    if (File.Exists(dst)) continue;
+
+                    if (exeHome != null)
+                    {
+                        string a = Path.Combine(exeHome, name);
+                        if (!string.Equals(a, dst, StringComparison.OrdinalIgnoreCase) && File.Exists(a))
+                        {
+                            File.Copy(a, dst, false);
+                            continue;
+                        }
+                    }
+                    string src = Path.Combine(Paths.ClashHome, name);
+                    if (File.Exists(src)) File.Copy(src, dst, false);
+                }
+                catch { }
+            }
+        }
+
+        public static string FindCoreExe()
+        {
+            string env = Environment.GetEnvironmentVariable("CLASHKIT_CORE");
+            if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
+
+            string configured = Settings.Get("CorePath", null);
+            if (!string.IsNullOrEmpty(configured) && File.Exists(configured)) return configured;
+
+            // 程序自身所在目录（安装包可能装到自定义路径）
+            try
+            {
+                string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+                if (!string.IsNullOrEmpty(exeDir))
+                {
+                    string m = Path.Combine(exeDir, "mihomo.exe");
+                    if (File.Exists(m)) return m;
+                    string c = Path.Combine(exeDir, "clash-win64.exe");
+                    if (File.Exists(c)) return c;
+                }
+            }
+            catch { }
+
+            // ClashKit 自带内核：优先 mihomo（支持新格式订阅），其次老 clash
+            string mihomo = Path.Combine(Paths.BaseDir, "mihomo.exe");
+            if (File.Exists(mihomo)) return mihomo;
+
+            string local = Path.Combine(Paths.BaseDir, "clash-win64.exe");
+            if (File.Exists(local)) return local;
+
+            List<string> candidates = new List<string>(new string[]
+            {
+                @"D:\Clash.for.Windows",
+                @"C:\Program Files\Clash for Windows",
+                @"C:\Program Files (x86)\Clash for Windows"
+            });
+            string[] uninstallKeys = new string[]
+            {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+            };
+            foreach (string uk in uninstallKeys)
+            {
+                try
+                {
+                    using (RegistryKey k = Registry.LocalMachine.OpenSubKey(uk))
+                    {
+                        if (k == null) continue;
+                        foreach (string sub in k.GetSubKeyNames())
+                        {
+                            using (RegistryKey s = k.OpenSubKey(sub))
+                            {
+                                if (s == null) continue;
+                                string name = s.GetValue("DisplayName") as string;
+                                if (name == null || name.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                                string loc = s.GetValue("InstallLocation") as string;
+                                if (!string.IsNullOrEmpty(loc)) candidates.Add(loc);
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            foreach (string b in candidates)
+            {
+                try
+                {
+                    if (!Directory.Exists(b)) continue;
+                    string[] tryPaths = new string[]
+                    {
+                        Path.Combine(b, "resources", "static", "files", "win", "x64", "clash-win64.exe"),
+                        Path.Combine(b, "resources", "static", "files", "win", "clash-win64.exe"),
+                        Path.Combine(b, "clash-win64.exe")
+                    };
+                    foreach (string tp in tryPaths) if (File.Exists(tp)) return tp;
+                    string[] found = Directory.GetFiles(b, "clash-win64.exe", SearchOption.AllDirectories);
+                    if (found.Length > 0) return found[0];
+                }
+                catch { }
+            }
+
+            foreach (string drive in new string[] { @"D:\", @"C:\", @"E:\" })
+            {
+                try
+                {
+                    if (!Directory.Exists(drive)) continue;
+                    foreach (string d in Directory.GetDirectories(drive))
+                    {
+                        string name = Path.GetFileName(d);
+                        if (name.IndexOf("clash", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        string[] found = Directory.GetFiles(d, "clash-win64.exe", SearchOption.AllDirectories);
+                        if (found.Length > 0) return found[0];
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        public void Start()
+        {
+            if (WaitPort(ProxyPort, 300))
+                throw new Exception("端口 " + ProxyPort + " 已被占用，请先退出 Clash for Windows（或在 settings.ini 改 ProxyPort）");
+
+            string exe = FindCoreExe();
+            if (exe == null) throw new Exception("找不到 clash-win64.exe，请放到 " + Paths.BaseDir + " 或在 settings.ini 指定 CorePath");
+
+            string cfg = ConfigBuilder.Build(ProxyPort, ApiPort);
+
+            Paths.Ensure();
+            EnsureCoreHome();
+            CoreLogBuffer.Clear();
+            try { if (File.Exists(Paths.CoreLog)) File.Delete(Paths.CoreLog); } catch { }
+
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = exe;
+            psi.Arguments = "-d \"" + CoreHome + "\" -f \"" + cfg + "\"";
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            psi.WorkingDirectory = Paths.ClashHome;
+
+            Process p = new Process();
+            p.StartInfo = psi;
+            p.EnableRaisingEvents = true;
+            p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { AppendCoreLog(e.Data); };
+            p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { AppendCoreLog(e.Data); };
+            p.Exited += delegate
+            {
+                Log.Write("clash 内核进程已退出，退出码 " + SafeExitCode(p));
+                bool expected;
+                lock (_gate) { expected = _stopping; }
+                if (!expected)
+                {
+                    Log.Write("内核是意外退出，立刻清理系统代理");
+                    try { SystemProxy.Disable(); } catch { }
+                    Action handler = UnexpectedExit;
+                    if (handler != null) { try { handler(); } catch { } }
+                }
+            };
+
+            lock (_gate) { _proc = p; }
+            p.Start();
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+
+            try { File.WriteAllText(Paths.CorePid, p.Id.ToString()); } catch { }
+            Log.Write("clash 内核已启动，PID=" + p.Id);
+
+            if (!WaitPort(ProxyPort, 15000))
+            {
+                Stop();
+                throw new Exception("内核启动超时：15 秒内 " + ProxyPort + " 端口没有监听，请看 core.log");
+            }
+            Log.Write("内核端口 " + ProxyPort + " 已就绪");
+
+            if (!WaitApi(6000))
+            {
+                Stop();
+                throw new Exception("内核 API 未响应，可能配置有误，请看 core.log");
+            }
+            try { SelectionSync.Apply(Paths.ClashHome); }
+            catch (Exception ex) { Log.Write("分组同步异常：" + ex.Message); }
+        }
+
+        private static bool WaitApi(int timeoutMs)
+        {
+            int waited = 0;
+            while (waited < timeoutMs)
+            {
+                if (ClashApi.Ping(800)) return true;
+                Thread.Sleep(150);
+                waited += 150;
+            }
+            return false;
+        }
+
+        private static int SafeExitCode(Process p)
+        {
+            try { return p.ExitCode; } catch { return -1; }
+        }
+
+        private static void AppendCoreLog(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            CoreLogBuffer.Add(line);
+            try { File.AppendAllText(Paths.CoreLog, line + Environment.NewLine, Encoding.UTF8); } catch { }
+        }
+
+        public static bool WaitPort(int port, int timeoutMs)
+        {
+            int waited = 0;
+            while (waited < timeoutMs)
+            {
+                try
+                {
+                    using (TcpClient c = new TcpClient())
+                    {
+                        IAsyncResult ar = c.BeginConnect("127.0.0.1", port, null, null);
+                        if (ar.AsyncWaitHandle.WaitOne(300))
+                        {
+                            c.EndConnect(ar);
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+                Thread.Sleep(120);
+                waited += 120;
+            }
+            return false;
+        }
+
+        public void Stop()
+        {
+            Process p;
+            lock (_gate) { p = _proc; _proc = null; _stopping = true; }
+            try
+            {
+                if (p != null && !p.HasExited)
+                {
+                    try { p.Kill(); } catch { }
+                    try { p.WaitForExit(3000); } catch { }
+                }
+            }
+            catch { }
+            lock (_gate) { _stopping = false; }
+            try { if (File.Exists(Paths.CorePid)) File.Delete(Paths.CorePid); } catch { }
+            Log.Write("clash 内核已停止");
+        }
+    }
+
+    // ================================================================== 看门狗
+
+    internal static class Watchdog
+    {
+        public static void Run(int parentPid)
+        {
+            Log.Write("看门狗启动，监控父进程 PID=" + parentPid);
+            try
+            {
+                Process parent = Process.GetProcessById(parentPid);
+                parent.WaitForExit();
+            }
+            catch { }
+
+            Log.Write("检测到父进程退出，开始即时清理");
+            try { SystemProxy.Disable(); } catch (Exception ex) { Log.Write("看门狗关闭代理失败：" + ex.Message); }
+            try { KillOrphanCore(); } catch (Exception ex) { Log.Write("看门狗结束内核失败：" + ex.Message); }
+            Log.Write("看门狗清理完成，退出");
+        }
+
+        private static void KillOrphanCore()
+        {
+            try
+            {
+                if (!File.Exists(Paths.CorePid)) return;
+                int pid;
+                if (!int.TryParse(File.ReadAllText(Paths.CorePid).Trim(), out pid)) return;
+                Process p = Process.GetProcessById(pid);
+                if (p.ProcessName.IndexOf("clash", StringComparison.OrdinalIgnoreCase) < 0) return;
+                p.Kill();
+                p.WaitForExit(2000);
+                Log.Write("看门狗已结束遗留内核 PID=" + pid);
+                try { File.Delete(Paths.CorePid); } catch { }
+            }
+            catch { }
+        }
+    }
+
+    // ================================================================== 主界面
+
+    internal class MainForm : Form
+    {
+        private readonly KitContext _ctx;
+
+        private readonly Label _lblStatus;
+        private readonly Label _lblAddr;
+        private readonly Panel _dot;
+        private readonly Button _btnPower;
+        private readonly Button _btnProxy;
+        private readonly ComboBox _cmbMode;
+        private readonly CheckBox _chkAuto;
+
+        private readonly ComboBox _cmbGroup;
+        private readonly Panel _nodeList;
+        private readonly Button _btnDelay;
+        private readonly Label _lblNodeHint;
+
+        private readonly List<string> _nodes = new List<string>();
+        private readonly Dictionary<string, int> _delays = new Dictionary<string, int>(StringComparer.Ordinal);
+        private string _currentNode;
+        private string _selectedNode;
+
+        private readonly Label _lblUp;
+        private readonly Label _lblDown;
+        private readonly Label _lblTotal;
+        private readonly TextBox _txtLog;
+
+        private readonly System.Windows.Forms.Timer _timer;
+        private readonly System.Windows.Forms.Timer _slowTimer;
+
+        private long _lastUp, _lastDown;
+        private DateTime _lastSample = DateTime.MinValue;
+        private bool _refreshingNodes;
+        private bool _updatingMode;
+        private bool _updatingAuto;
+        private bool _testing;
+        private int _lastLogLines = -1;
+
+        private static readonly Color Bg = Color.FromArgb(243, 245, 248);
+        private static readonly Color Card = Color.White;
+        private static readonly Color Accent = Color.FromArgb(46, 160, 67);
+        private static readonly Color Danger = Color.FromArgb(203, 68, 74);
+        private static readonly Color TextMain = Color.FromArgb(33, 37, 41);
+        private static readonly Color TextSub = Color.FromArgb(110, 118, 129);
+        private static readonly Color Line = Color.FromArgb(226, 230, 235);
+
+        public MainForm(KitContext ctx)
+        {
+            _ctx = ctx;
+
+            Text = "ClashKit";
+            ClientSize = new Size(780, 700);
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Bg;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            DoubleBuffered = true;
+            Icon = KitContext.MakeIcon();
+
+            // ---------- 顶部标题区 ----------
+            Panel header = new Panel();
+            header.Location = new Point(0, 0);
+            header.Size = new Size(780, 78);
+            header.BackColor = Color.White;
+            header.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (Pen pen = new Pen(Line)) e.Graphics.DrawLine(pen, 0, 77, 780, 77);
+            };
+            Controls.Add(header);
+
+            Label logo = MakeLabel("ClashKit", 20, 14, 200, 30, new Font("Microsoft YaHei UI", 17f, FontStyle.Bold), TextMain);
+            header.Controls.Add(logo);
+
+            _dot = new Panel();
+            _dot.Location = new Point(22, 50);
+            _dot.Size = new Size(9, 9);
+            _dot.BackColor = Color.Gray;
+            header.Controls.Add(_dot);
+
+            _lblStatus = MakeLabel("已停止", 38, 43, 420, 22, new Font("Microsoft YaHei UI", 10f), TextSub);
+            header.Controls.Add(_lblStatus);
+
+            _lblAddr = MakeLabel("", 470, 43, 200, 22, new Font("Consolas", 9f), TextSub);
+            _lblAddr.TextAlign = ContentAlignment.MiddleRight;
+            header.Controls.Add(_lblAddr);
+
+            Button btnMin = MakeButton("最小化到托盘", 610, 20, 148, 30, Color.FromArgb(240, 242, 245), TextSub, delegate
+            {
+                _ctx.HideToTray();
+            });
+            btnMin.FlatAppearance.BorderSize = 1;
+            btnMin.FlatAppearance.BorderColor = Line;
+            header.Controls.Add(btnMin);
+
+            // ---------- 左侧控制卡 ----------
+            Panel cardCtl = MakeCard(20, 96, 330, 262);
+            cardCtl.Controls.Add(MakeLabel("控制", 18, 14, 100, 24, new Font("Microsoft YaHei UI", 11f, FontStyle.Bold), TextMain));
+
+            _btnPower = MakeButton("启动代理", 18, 52, 294, 46, Accent, Color.White, delegate { _ctx.ToggleProxy(); });
+            _btnPower.Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold);
+            cardCtl.Controls.Add(_btnPower);
+
+            _btnProxy = MakeButton("系统代理：已关闭", 18, 110, 294, 38, Color.FromArgb(240, 242, 245), TextMain, delegate
+            {
+                _ctx.ToggleSystemProxy();
+            });
+            _btnProxy.FlatAppearance.BorderSize = 1;
+            _btnProxy.FlatAppearance.BorderColor = Line;
+            cardCtl.Controls.Add(_btnProxy);
+
+            cardCtl.Controls.Add(MakeLabel("模式", 18, 166, 60, 24, new Font("Microsoft YaHei UI", 9f), TextSub));
+            _cmbMode = new ComboBox();
+            _cmbMode.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbMode.Location = new Point(70, 162);
+            _cmbMode.Size = new Size(150, 26);
+            _cmbMode.Items.AddRange(new object[] { "规则 (rule)", "全局 (global)", "直连 (direct)" });
+            _cmbMode.SelectedIndex = 0;
+            _cmbMode.SelectedIndexChanged += delegate { ApplyMode(); };
+            cardCtl.Controls.Add(_cmbMode);
+
+            Button btnFolder = MakeButton("目录", 236, 161, 76, 28, Color.FromArgb(240, 242, 245), TextSub, delegate { OpenFolder(); });
+            btnFolder.FlatAppearance.BorderSize = 1;
+            btnFolder.FlatAppearance.BorderColor = Line;
+            cardCtl.Controls.Add(btnFolder);
+
+            Button btnImport = MakeButton("导入订阅地址…", 18, 192, 178, 26, Color.FromArgb(240, 242, 245), TextMain, delegate { OpenImport(); });
+            btnImport.FlatAppearance.BorderSize = 1;
+            btnImport.FlatAppearance.BorderColor = Line;
+            cardCtl.Controls.Add(btnImport);
+
+            Button btnUpdate = MakeButton("立即更新", 202, 192, 110, 26, Color.FromArgb(240, 242, 245), TextMain, delegate { _ctx.UpdateActiveNow(); });
+            btnUpdate.FlatAppearance.BorderSize = 1;
+            btnUpdate.FlatAppearance.BorderColor = Line;
+            cardCtl.Controls.Add(btnUpdate);
+
+            _chkAuto = new CheckBox();
+            _chkAuto.Text = "启动时检查订阅更新（默认关闭）";
+            _chkAuto.Location = new Point(18, 224);
+            _chkAuto.Size = new Size(294, 22);
+            _chkAuto.ForeColor = TextSub;
+            _chkAuto.FlatStyle = FlatStyle.System;
+            _chkAuto.Checked = Settings.GetInt("CheckUpdateOnStart", 0) == 1;
+            _chkAuto.CheckedChanged += delegate { ToggleAutoUpdate(); };
+            cardCtl.Controls.Add(_chkAuto);
+            Controls.Add(cardCtl);
+
+            // ---------- 右侧节点卡 ----------
+            Panel cardNode = MakeCard(362, 96, 398, 262);
+            cardNode.Controls.Add(MakeLabel("节点", 18, 14, 100, 24, new Font("Microsoft YaHei UI", 11f, FontStyle.Bold), TextMain));
+
+            cardNode.Controls.Add(MakeLabel("分组", 18, 50, 44, 24, new Font("Microsoft YaHei UI", 9f), TextSub));
+            _cmbGroup = new ComboBox();
+            _cmbGroup.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbGroup.Location = new Point(62, 46);
+            _cmbGroup.Size = new Size(200, 26);
+            _cmbGroup.SelectedIndexChanged += delegate { LoadNodes(); };
+            cardNode.Controls.Add(_cmbGroup);
+
+            _btnDelay = MakeButton("全部测速", 270, 46, 108, 28, Color.FromArgb(240, 242, 245), TextMain, delegate { TestAllDelays(); });
+            _btnDelay.FlatAppearance.BorderSize = 1;
+            _btnDelay.FlatAppearance.BorderColor = Line;
+            cardNode.Controls.Add(_btnDelay);
+
+            _nodeList = new Panel();
+            _nodeList.Location = new Point(18, 84);
+            _nodeList.Size = new Size(360, 156);
+            _nodeList.BackColor = Color.White;
+            _nodeList.AutoScroll = true;
+            _nodeList.BorderStyle = BorderStyle.FixedSingle;
+            cardNode.Controls.Add(_nodeList);
+
+            _lblNodeHint = MakeLabel("当前：-", 18, 244, 360, 18, new Font("Microsoft YaHei UI", 8.5f), TextSub);
+            cardNode.Controls.Add(_lblNodeHint);
+            Controls.Add(cardNode);
+
+            // ---------- 流量卡 ----------
+            Panel cardFlow = MakeCard(20, 370, 740, 84);
+            cardFlow.Controls.Add(MakeLabel("流量", 18, 12, 100, 22, new Font("Microsoft YaHei UI", 10f, FontStyle.Bold), TextMain));
+            _lblUp = MakeLabel("↑ 0 B/s", 18, 44, 150, 26, new Font("Consolas", 13f, FontStyle.Bold), Accent);
+            _lblDown = MakeLabel("↓ 0 B/s", 188, 44, 160, 26, new Font("Consolas", 13f, FontStyle.Bold), Color.FromArgb(48, 120, 210));
+            _lblTotal = MakeLabel("", 380, 50, 340, 22, new Font("Consolas", 9f), TextSub);
+            _lblTotal.TextAlign = ContentAlignment.MiddleRight;
+            cardFlow.Controls.Add(_lblUp);
+            cardFlow.Controls.Add(_lblDown);
+            cardFlow.Controls.Add(_lblTotal);
+            Controls.Add(cardFlow);
+
+            // ---------- 日志卡 ----------
+            Panel cardLog = MakeCard(20, 466, 740, 168);
+            cardLog.Controls.Add(MakeLabel("日志", 18, 12, 100, 22, new Font("Microsoft YaHei UI", 10f, FontStyle.Bold), TextMain));
+            Button btnClear = MakeButton("清空", 664, 10, 58, 26, Color.FromArgb(240, 242, 245), TextSub, delegate { _txtLog.Clear(); });
+            btnClear.FlatAppearance.BorderSize = 1;
+            btnClear.FlatAppearance.BorderColor = Line;
+            cardLog.Controls.Add(btnClear);
+
+            _txtLog = new TextBox();
+            _txtLog.Location = new Point(18, 42);
+            _txtLog.Size = new Size(704, 112);
+            _txtLog.Multiline = true;
+            _txtLog.ReadOnly = true;
+            _txtLog.ScrollBars = ScrollBars.Vertical;
+            _txtLog.WordWrap = false;
+            _txtLog.Font = new Font("Consolas", 8.5f);
+            _txtLog.BackColor = Color.FromArgb(250, 251, 252);
+            _txtLog.BorderStyle = BorderStyle.FixedSingle;
+            cardLog.Controls.Add(_txtLog);
+            Controls.Add(cardLog);
+
+            // ---------- 底部提示 ----------
+            Label footer = MakeLabel("关闭窗口 = 退出并立即清理系统代理；要常驻请点「最小化到托盘」。", 22, 650, 720, 22,
+                new Font("Microsoft YaHei UI", 8.5f), TextSub);
+            Controls.Add(footer);
+
+            _timer = new System.Windows.Forms.Timer();
+            _timer.Interval = 1000;
+            _timer.Tick += delegate { Tick(); };
+            _timer.Start();
+
+            _slowTimer = new System.Windows.Forms.Timer();
+            _slowTimer.Interval = 4000;
+            _slowTimer.Tick += delegate { RefreshGroupsIfNeeded(); };
+            _slowTimer.Start();
+
+            FormClosing += delegate(object s, FormClosingEventArgs e)
+            {
+                if (e.CloseReason == CloseReason.UserClosing && !_ctx.IsExiting)
+                {
+                    _ctx.ExitApp();
+                }
+            };
+
+            RefreshUi();
+        }
+
+        // ---------------------------------------------------------- 小工具
+
+        private static Panel MakeCard(int x, int y, int w, int h)
+        {
+            Panel p = new Panel();
+            p.Location = new Point(x, y);
+            p.Size = new Size(w, h);
+            p.BackColor = Card;
+            p.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (Pen pen = new Pen(Line)) e.Graphics.DrawRectangle(pen, 0, 0, w - 1, h - 1);
+            };
+            return p;
+        }
+
+        private static Label MakeLabel(string text, int x, int y, int w, int h, Font f, Color c)
+        {
+            Label l = new Label();
+            l.Text = text;
+            l.Location = new Point(x, y);
+            l.Size = new Size(w, h);
+            l.Font = f;
+            l.ForeColor = c;
+            l.BackColor = Color.Transparent;
+            l.AutoEllipsis = true;
+            return l;
+        }
+
+        private static Button MakeButton(string text, int x, int y, int w, int h, Color bg, Color fg, EventHandler onClick)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.Location = new Point(x, y);
+            b.Size = new Size(w, h);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 0;
+            b.BackColor = bg;
+            b.ForeColor = fg;
+            b.Cursor = Cursors.Hand;
+            b.UseVisualStyleBackColor = false;
+            if (onClick != null) b.Click += onClick;
+            return b;
+        }
+
+        private static void OpenFolder()
+        {
+            try { Process.Start("explorer.exe", Paths.BaseDir); } catch { }
+        }
+
+        private void OpenImport()
+        {
+            using (ImportForm f = new ImportForm(_ctx))
+            {
+                f.ShowDialog(this);
+            }
+        }
+
+        public void ResetGroups()
+        {
+            _cmbGroup.Items.Clear();
+            _nodes.Clear();
+            _delays.Clear();
+            _currentNode = null;
+            _selectedNode = null;
+            _lblNodeHint.Text = "当前：-";
+            RebuildNodeList();
+            RefreshGroupsIfNeeded();
+        }
+
+        // ---------------------------------------------------------- 定时刷新
+
+        private void Tick()
+        {
+            RefreshUi();
+            RefreshTraffic();
+            RefreshLog();
+        }
+
+        private void RefreshUi()
+        {
+            bool running = _ctx.Core.Running;
+            bool proxy = SystemProxy.On;
+
+            _dot.BackColor = running ? Accent : Color.FromArgb(170, 176, 186);
+            _lblStatus.Text = running
+                ? (proxy ? "运行中 · 系统代理已开启" : "运行中 · 系统代理已关闭")
+                : "已停止";
+            _lblAddr.Text = running ? "127.0.0.1:" + _ctx.Core.ProxyPort : "";
+
+            _btnPower.Text = running ? "停止代理" : "启动代理";
+            _btnPower.BackColor = running ? Danger : Accent;
+
+            _btnProxy.Text = proxy ? "系统代理：已开启" : "系统代理：已关闭";
+            _btnProxy.ForeColor = proxy ? Accent : TextMain;
+            _btnProxy.Enabled = running;
+
+            _cmbMode.Enabled = running;
+
+            _cmbGroup.Enabled = running;
+            _nodeList.Enabled = running;
+            _btnDelay.Enabled = running && !_testing;
+
+            // 停止状态下不保留旧的节点列表，避免看起来像还在用
+            if (!running)
+            {
+                if (_nodes.Count > 0)
+                {
+                    _nodes.Clear();
+                    _delays.Clear();
+                    _currentNode = null;
+                    _selectedNode = null;
+                    _cmbGroup.Items.Clear();
+                    RebuildNodeList();
+                }
+                _lblNodeHint.Text = "点「启动代理」后加载节点";
+            }
+
+            bool autoOn = Settings.GetInt("CheckUpdateOnStart", 0) == 1;
+            if (_chkAuto.Checked != autoOn)
+            {
+                _updatingAuto = true;
+                try { _chkAuto.Checked = autoOn; }
+                finally { _updatingAuto = false; }
+            }
+        }
+
+        private void ToggleAutoUpdate()
+        {
+            if (_updatingAuto) return;
+            if (_chkAuto.Checked)
+            {
+                Settings.Set("CheckUpdateOnStart", "1");
+                if (Settings.GetInt("UpdateHours", 24) <= 0) Settings.Set("UpdateHours", "24");
+                Log.Write("已开启：启动时检查订阅更新");
+            }
+            else
+            {
+                Settings.Set("CheckUpdateOnStart", "0");
+                Log.Write("已关闭：启动时不再检查订阅更新");
+            }
+        }
+
+        private void RefreshTraffic()
+        {
+            if (!_ctx.Core.Running)
+            {
+                _lblUp.Text = "↑ 0 B/s";
+                _lblDown.Text = "↓ 0 B/s";
+                _lblTotal.Text = "";
+                _lastSample = DateTime.MinValue;
+                return;
+            }
+
+            long[] t = ClashApi.GetTraffic();
+            if (t == null) return;
+
+            DateTime now = DateTime.Now;
+            if (_lastSample != DateTime.MinValue)
+            {
+                double sec = Math.Max(0.2, (now - _lastSample).TotalSeconds);
+                long dUp = Math.Max(0, t[0] - _lastUp);
+                long dDown = Math.Max(0, t[1] - _lastDown);
+                _lblUp.Text = "↑ " + FormatSpeed(dUp / sec);
+                _lblDown.Text = "↓ " + FormatSpeed(dDown / sec);
+            }
+            _lastUp = t[0];
+            _lastDown = t[1];
+            _lastSample = now;
+            _lblTotal.Text = "累计  ↑ " + FormatBytes(t[0]) + "   ↓ " + FormatBytes(t[1]);
+        }
+
+        private void RefreshLog()
+        {
+            string[] appLines = Log.Snapshot();
+            string[] coreLines = CoreLogBuffer.Snapshot();
+            int total = appLines.Length + coreLines.Length;
+            if (total == _lastLogLines) return;
+            _lastLogLines = total;
+
+            StringBuilder sb = new StringBuilder();
+            int start = Math.Max(0, appLines.Length - 40);
+            for (int i = start; i < appLines.Length; i++) sb.AppendLine("[kit] " + appLines[i]);
+            int cstart = Math.Max(0, coreLines.Length - 40);
+            for (int i = cstart; i < coreLines.Length; i++) sb.AppendLine("[core] " + coreLines[i]);
+
+            _txtLog.Text = sb.ToString();
+            _txtLog.SelectionStart = _txtLog.TextLength;
+            _txtLog.ScrollToCaret();
+        }
+
+        private static string FormatBytes(long b)
+        {
+            if (b < 1024) return b + " B";
+            if (b < 1024 * 1024) return (b / 1024.0).ToString("0.0") + " KB";
+            if (b < 1024L * 1024 * 1024) return (b / 1024.0 / 1024).ToString("0.00") + " MB";
+            return (b / 1024.0 / 1024 / 1024).ToString("0.00") + " GB";
+        }
+
+        private static string FormatSpeed(double bytesPerSec)
+        {
+            if (bytesPerSec < 1024) return bytesPerSec.ToString("0") + " B/s";
+            if (bytesPerSec < 1024 * 1024) return (bytesPerSec / 1024).ToString("0.0") + " KB/s";
+            return (bytesPerSec / 1024 / 1024).ToString("0.00") + " MB/s";
+        }
+
+        // ---------------------------------------------------------- 节点
+
+        private void RefreshGroupsIfNeeded()
+        {
+            RefreshMode();
+            if (!_ctx.Core.Running || _refreshingNodes) return;
+            if (_cmbGroup.Items.Count > 0) return;
+            _refreshingNodes = true;
+            try
+            {
+                List<string> groups = ClashApi.GetGroups();
+                if (groups.Count == 0) return;
+
+                string current = _cmbGroup.SelectedItem as string;
+                _cmbGroup.Items.Clear();
+                foreach (string g in groups) _cmbGroup.Items.Add(g);
+
+                int idx;
+                if (current != null && (idx = _cmbGroup.Items.IndexOf(current)) >= 0)
+                {
+                    // 保持上次选择
+                }
+                else
+                {
+                    idx = _cmbGroup.Items.IndexOf("Proxy");
+                    if (idx < 0) idx = _cmbGroup.Items.IndexOf("GLOBAL");
+                    if (idx < 0) idx = 0;
+                }
+                _cmbGroup.SelectedIndex = idx;
+            }
+            catch { }
+            finally { _refreshingNodes = false; }
+        }
+
+        private void LoadNodes()
+        {
+            if (!_ctx.Core.Running) return;
+            string group = _cmbGroup.SelectedItem as string;
+            if (string.IsNullOrEmpty(group)) return;
+
+            try
+            {
+                _currentNode = ClashApi.GetNow(group);
+                List<string> nodes = ClashApi.GetNodes(group);
+                _nodes.Clear();
+                _nodes.AddRange(nodes);
+                _delays.Clear();
+                _selectedNode = _currentNode;
+                _lblNodeHint.Text = "当前：" + (_currentNode ?? "-");
+                RebuildNodeList();
+            }
+            catch { }
+        }
+
+        // 节点列表：每行 = 名称 + 延迟 + 「启用」按钮
+        private void RebuildNodeList()
+        {
+            if (_nodeList == null) return;
+            _nodeList.SuspendLayout();
+            for (int i = _nodeList.Controls.Count - 1; i >= 0; i--)
+            {
+                Control c = _nodeList.Controls[i];
+                _nodeList.Controls.RemoveAt(i);
+                c.Dispose();
+            }
+
+            const int rowH = 26;
+            int y = 0;
+            foreach (string node in _nodes)
+            {
+                string n = node;
+                bool isCurrent = (n == _currentNode);
+                bool isSelected = (n == _selectedNode) && !isCurrent;
+
+                Panel row = new Panel();
+                row.Location = new Point(0, y);
+                row.Size = new Size(Math.Max(140, _nodeList.ClientSize.Width - 1), rowH);
+                row.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                row.BackColor = isCurrent
+                    ? Color.FromArgb(231, 248, 237)
+                    : (isSelected ? Color.FromArgb(238, 244, 252) : Color.White);
+                row.Cursor = Cursors.Hand;
+                row.Tag = n;
+
+                Label name = new Label();
+                name.Text = n;
+                name.Location = new Point(6, 3);
+                name.Size = new Size(166, 20);
+                name.AutoEllipsis = true;
+                name.Font = new Font("Microsoft YaHei UI", 8.5f, isCurrent ? FontStyle.Bold : FontStyle.Regular);
+                name.ForeColor = isCurrent ? Accent : TextMain;
+                name.Cursor = Cursors.Hand;
+
+                int d;
+                bool has = _delays.TryGetValue(n, out d);
+                Label delay = new Label();
+                delay.Text = !has ? "—" : (d == -2 ? "测速中" : (d > 0 ? d + " ms" : "超时"));
+                delay.ForeColor = !has ? TextSub : (d == -2 ? TextSub : DelayColor(d));
+                delay.Location = new Point(174, 3);
+                delay.Size = new Size(68, 20);
+                delay.Font = new Font("Microsoft YaHei UI", 8.5f);
+                delay.TextAlign = ContentAlignment.MiddleRight;
+
+                Button act = new Button();
+                act.Text = isCurrent ? "使用中" : "启用";
+                act.Location = new Point(248, 1);
+                act.Size = new Size(86, 24);
+                act.FlatStyle = FlatStyle.Flat;
+                act.FlatAppearance.BorderSize = isCurrent ? 0 : 1;
+                act.FlatAppearance.BorderColor = Line;
+                act.BackColor = isCurrent ? Color.FromArgb(231, 248, 237) : Color.FromArgb(244, 246, 249);
+                act.ForeColor = isCurrent ? Accent : TextMain;
+                act.Cursor = Cursors.Hand;
+                act.Enabled = !isCurrent;
+                act.Click += delegate { SelectNode(n); };
+
+                EventHandler pick = delegate { _selectedNode = n; RebuildNodeList(); };
+                row.Click += pick;
+                name.Click += pick;
+
+                row.Controls.Add(name);
+                row.Controls.Add(delay);
+                row.Controls.Add(act);
+                _nodeList.Controls.Add(row);
+                y += rowH;
+            }
+
+            _nodeList.ResumeLayout();
+        }
+
+        private static Color DelayColor(int d)
+        {
+            if (d <= 0) return Danger;
+            if (d < 300) return Accent;
+            if (d < 800) return Color.FromArgb(200, 140, 0);
+            return Danger;
+        }
+
+        private void UpdateRowDelay(string node, int delay)
+        {
+            foreach (Control c in _nodeList.Controls)
+            {
+                if (!string.Equals(c.Tag as string, node, StringComparison.Ordinal)) continue;
+                if (c.Controls.Count >= 2)
+                {
+                    Label dl = c.Controls[1] as Label;
+                    if (dl != null)
+                    {
+                        dl.Text = delay > 0 ? delay + " ms" : "超时";
+                        dl.ForeColor = DelayColor(delay);
+                    }
+                }
+                break;
+            }
+        }
+
+        private void SelectNode(string node)
+        {
+            if (!_ctx.Core.Running)
+            {
+                MessageBox.Show("内核没有运行，先点「启动代理」。", "ClashKit",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string group = _cmbGroup.SelectedItem as string;
+            if (string.IsNullOrEmpty(group)) return;
+            if (ClashApi.Select(group, node))
+            {
+                _currentNode = node;
+                _selectedNode = node;
+                _lblNodeHint.Text = "当前：" + node;
+                RebuildNodeList();
+            }
+        }
+
+        // 测速完成后按延迟升序排序，超时的排到最后
+        private void SortNodesByDelay()
+        {
+            _nodes.Sort(delegate(string a, string b)
+            {
+                int da, db;
+                bool ha = _delays.TryGetValue(a, out da) && da > 0;
+                bool hb = _delays.TryGetValue(b, out db) && db > 0;
+                if (ha && hb) return da.CompareTo(db);
+                if (ha) return -1;
+                if (hb) return 1;
+                return string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            });
+        }
+
+        private void ApplyMode()
+        {
+            if (_updatingMode) return;
+            if (!_ctx.Core.Running) return;
+            string mode = "rule";
+            if (_cmbMode.SelectedIndex == 1) mode = "global";
+            if (_cmbMode.SelectedIndex == 2) mode = "direct";
+            ClashApi.SetMode(mode);
+        }
+
+        private void RefreshMode()
+        {
+            if (!_ctx.Core.Running) return;
+            string mode = ClashApi.GetMode();
+            if (mode == null) return;
+            int want = 0;
+            if (mode.Equals("global", StringComparison.OrdinalIgnoreCase)) want = 1;
+            else if (mode.Equals("direct", StringComparison.OrdinalIgnoreCase)) want = 2;
+            if (_cmbMode.SelectedIndex == want) return;
+            _updatingMode = true;
+            try { _cmbMode.SelectedIndex = want; }
+            finally { _updatingMode = false; }
+        }
+
+        private void TestAllDelays()
+        {
+            if (!_ctx.Core.Running) return;
+            string group = _cmbGroup.SelectedItem as string;
+            if (string.IsNullOrEmpty(group)) return;
+            if (_nodes.Count == 0) return;
+
+            _testing = true;
+            _btnDelay.Enabled = false;
+            _btnDelay.Text = "测速中…";
+
+            List<string> nodes = new List<string>(_nodes);
+            _delays.Clear();
+            foreach (string n in _nodes) _delays[n] = -2;   // -2 = 测速中
+            RebuildNodeList();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int index = 0;
+                object gate = new object();
+                List<Thread> workers = new List<Thread>();
+                for (int w = 0; w < 4; w++)
+                {
+                    Thread t = new Thread(delegate()
+                    {
+                        while (true)
+                        {
+                            string node;
+                            lock (gate)
+                            {
+                                if (index >= nodes.Count) return;
+                                node = nodes[index++];
+                            }
+                            int delay = ClashApi.TestDelay(node);
+                            string captured = node;
+                            SafeUi(delegate
+                            {
+                                _delays[captured] = delay;
+                                UpdateRowDelay(captured, delay);
+                            });
+                        }
+                    });
+                    t.IsBackground = true;
+                    t.Start();
+                    workers.Add(t);
+                }
+                foreach (Thread t in workers) t.Join();
+                SafeUi(delegate
+                {
+                    SortNodesByDelay();
+                    RebuildNodeList();
+                    _testing = false;
+                    _btnDelay.Enabled = true;
+                    _btnDelay.Text = "全部测速";
+                    Log.Write("测速完成，已按延迟排序");
+                });
+            });
+        }
+
+        private void SafeUi(Action a)
+        {
+            try
+            {
+                if (IsDisposed) return;
+                if (InvokeRequired) BeginInvoke(a);
+                else a();
+            }
+            catch { }
+        }
+
+        public void RefreshNow()
+        {
+            RefreshUi();
+            RefreshGroupsIfNeeded();
+            LoadNodes();
+        }
+
+        // 供自动化验证用：触发一次全部测速
+        public void StartDelayTest()
+        {
+            TestAllDelays();
+        }
+
+        public bool IsTesting { get { return _testing; } }
+        public int DelayCount { get { return _delays.Count; } }
+        public int NodeCount { get { return _nodes.Count; } }
+    }
+
+    // ================================================================== 订阅导入
+
+    internal class ImportForm : Form
+    {
+        private sealed class SubItem
+        {
+            public string File;
+            public string Name;
+            public DateTime When;
+            public bool Active;
+
+            public override string ToString()
+            {
+                return (Active ? "● " : "   ") + Name + "    " + When.ToString("yyyy-MM-dd HH:mm");
+            }
+        }
+
+        private static readonly Color Accent = Color.FromArgb(46, 160, 67);
+        private static readonly Color TextMain = Color.FromArgb(33, 37, 41);
+        private static readonly Color TextSub = Color.FromArgb(110, 118, 129);
+        private static readonly Color Line = Color.FromArgb(226, 230, 235);
+        private static readonly Color Danger = Color.FromArgb(203, 68, 74);
+
+        private readonly KitContext _ctx;
+        private readonly TextBox _txtUrl;
+        private readonly TextBox _txtName;
+        private readonly Label _lblStatus;
+        private readonly Button _btnImport;
+        private readonly ListBox _lst;
+
+        public ImportForm(KitContext ctx)
+        {
+            _ctx = ctx;
+            Text = "导入订阅";
+            ClientSize = new Size(560, 438);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            BackColor = Color.White;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            Icon = KitContext.MakeIcon();
+
+            Controls.Add(Lbl("订阅地址（Clash 格式，http / https）", 20, 16, 520, 22, TextSub));
+            _txtUrl = new TextBox();
+            _txtUrl.Location = new Point(20, 40);
+            _txtUrl.Size = new Size(520, 26);
+            _txtUrl.Font = new Font("Consolas", 9f);
+            Controls.Add(_txtUrl);
+
+            Controls.Add(Lbl("备注名（可选，留空自动取域名）", 20, 74, 520, 22, TextSub));
+            _txtName = new TextBox();
+            _txtName.Location = new Point(20, 98);
+            _txtName.Size = new Size(240, 26);
+            Controls.Add(_txtName);
+
+            _btnImport = new Button();
+            _btnImport.Text = "导入并启用";
+            _btnImport.Location = new Point(268, 96);
+            _btnImport.Size = new Size(272, 30);
+            _btnImport.FlatStyle = FlatStyle.Flat;
+            _btnImport.FlatAppearance.BorderSize = 0;
+            _btnImport.BackColor = Accent;
+            _btnImport.ForeColor = Color.White;
+            _btnImport.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            _btnImport.Cursor = Cursors.Hand;
+            _btnImport.UseVisualStyleBackColor = false;
+            _btnImport.Click += delegate { DoImport(); };
+            Controls.Add(_btnImport);
+
+            Button btnFile = Flat("从文件导入…", 20, 136, 150, 28, TextMain, delegate { PickFile(); });
+            Controls.Add(btnFile);
+
+            Controls.Add(Lbl("已导入的订阅（双击使用）", 20, 176, 520, 22, TextSub));
+
+            _lst = new ListBox();
+            _lst.Location = new Point(20, 200);
+            _lst.Size = new Size(520, 118);
+            _lst.Font = new Font("Microsoft YaHei UI", 9f);
+            _lst.DoubleClick += delegate { UseSelected(); };
+            Controls.Add(_lst);
+
+            Button btnUse = Flat("使用选中", 20, 330, 110, 30, TextMain, delegate { UseSelected(); });
+            Controls.Add(btnUse);
+            Button btnUpd = Flat("更新选中", 140, 330, 110, 30, TextMain, delegate { UpdateSelected(); });
+            Controls.Add(btnUpd);
+            Button btnDel = Flat("删除选中", 260, 330, 110, 30, TextMain, delegate { DeleteSelected(); });
+            Controls.Add(btnDel);
+            Button btnClose = Flat("关闭", 430, 330, 110, 30, TextSub, delegate { Close(); });
+            Controls.Add(btnClose);
+
+            _lblStatus = Lbl("", 20, 374, 520, 44, TextSub);
+            Controls.Add(_lblStatus);
+
+            RefreshList();
+        }
+
+        private static Label Lbl(string text, int x, int y, int w, int h, Color c)
+        {
+            Label l = new Label();
+            l.Text = text;
+            l.Location = new Point(x, y);
+            l.Size = new Size(w, h);
+            l.ForeColor = c;
+            l.BackColor = Color.Transparent;
+            return l;
+        }
+
+        private static Button Flat(string text, int x, int y, int w, int h, Color fg, EventHandler onClick)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.Location = new Point(x, y);
+            b.Size = new Size(w, h);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 1;
+            b.FlatAppearance.BorderColor = Line;
+            b.BackColor = Color.FromArgb(244, 246, 249);
+            b.ForeColor = fg;
+            b.Cursor = Cursors.Hand;
+            b.Click += onClick;
+            return b;
+        }
+
+        private void RefreshList()
+        {
+            _lst.Items.Clear();
+            string active = ProfileStore.ActiveName();
+            foreach (KeyValuePair<string, DateTime> kv in ProfileStore.List())
+            {
+                SubItem it = new SubItem();
+                it.File = kv.Key;
+                it.Name = SubscriptionImporter.DisplayName(kv.Key);
+                it.When = kv.Value;
+                it.Active = string.Equals(active, kv.Key, StringComparison.OrdinalIgnoreCase);
+                _lst.Items.Add(it);
+            }
+        }
+
+        private void DoImport()
+        {
+            string url = _txtUrl.Text == null ? "" : _txtUrl.Text.Trim();
+            string note = _txtName.Text == null ? "" : _txtName.Text.Trim();
+            if (url.Length == 0)
+            {
+                _lblStatus.ForeColor = Danger;
+                _lblStatus.Text = "请先填写订阅地址";
+                return;
+            }
+
+            _btnImport.Enabled = false;
+            _btnImport.Text = "下载中…";
+            _lblStatus.ForeColor = TextSub;
+            _lblStatus.Text = "正在下载订阅，最长等 20 秒…";
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string message;
+                string saved = SubscriptionImporter.Import(url, note, out message);
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        _btnImport.Enabled = true;
+                        _btnImport.Text = "导入并启用";
+                        _lblStatus.ForeColor = saved != null ? Accent : Danger;
+                        _lblStatus.Text = message;
+                        if (saved != null)
+                        {
+                            RefreshList();
+                            _ctx.ReloadProfile();
+                        }
+                    });
+                }
+                catch { }
+            });
+        }
+
+        private void PickFile()
+        {
+            using (OpenFileDialog dlg = new OpenFileDialog())
+            {
+                dlg.Title = "选择 Clash / Mihomo 配置文件";
+                dlg.Filter = "配置文件 (*.yml;*.yaml;*.txt)|*.yml;*.yaml;*.txt|所有文件 (*.*)|*.*";
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+                string message;
+                string saved = SubscriptionImporter.ImportFile(dlg.FileName, _txtName.Text, out message);
+                _lblStatus.ForeColor = saved != null ? Accent : Danger;
+                _lblStatus.Text = message;
+                if (saved != null)
+                {
+                    RefreshList();
+                    _ctx.ReloadProfile();
+                }
+            }
+        }
+
+        private void UseSelected()
+        {
+            SubItem it = _lst.SelectedItem as SubItem;
+            if (it == null) return;
+            ProfileStore.SetActive(it.File);
+            RefreshList();
+            _lblStatus.ForeColor = Accent;
+            _lblStatus.Text = "已切换到：" + it.Name;
+            _ctx.ReloadProfile();
+        }
+
+        private void DeleteSelected()
+        {
+            SubItem it = _lst.SelectedItem as SubItem;
+            if (it == null) return;
+            ProfileStore.Delete(it.File);
+            RefreshList();
+            _lblStatus.ForeColor = TextSub;
+            _lblStatus.Text = "已删除：" + it.Name;
+            _ctx.ReloadProfile();
+        }
+
+        private void UpdateSelected()
+        {
+            SubItem it = _lst.SelectedItem as SubItem;
+            if (it == null) return;
+            if (string.IsNullOrEmpty(SubscriptionImporter.GetUrl(it.File)))
+            {
+                _lblStatus.ForeColor = TextSub;
+                _lblStatus.Text = "这条订阅没有记录地址，无法更新；重新导入一次即可";
+                return;
+            }
+
+            _btnImport.Enabled = false;
+            _lblStatus.ForeColor = TextSub;
+            _lblStatus.Text = "正在更新订阅…";
+
+            string file = it.File;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string message;
+                bool ok = SubscriptionImporter.Update(file, out message);
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        _btnImport.Enabled = true;
+                        _lblStatus.ForeColor = ok ? Accent : Danger;
+                        _lblStatus.Text = message;
+                        if (ok)
+                        {
+                            RefreshList();
+                            _ctx.ReloadProfile();
+                        }
+                    });
+                }
+                catch { }
+            });
+        }
+    }
+
+    // ================================================================== 上下文
+
+    internal class KitContext : ApplicationContext
+    {
+        public readonly CoreRunner Core = new CoreRunner();
+
+        private readonly NotifyIcon _tray;
+        private MainForm _form;
+        private bool _exiting;
+        private readonly Icon _iconOn;
+        private readonly Icon _iconOff;
+        private readonly ToolStripMenuItem _miAuto;
+        private readonly ToolStripMenuItem _miStartOnLaunch;
+
+        public bool IsExiting { get { return _exiting; } }
+        public MainForm Form { get { return _form; } }
+
+        private readonly bool _skipSystemProxy;
+
+        public KitContext(bool startMinimized, bool skipSystemProxy, bool autoStart)
+        {
+            _skipSystemProxy = skipSystemProxy;
+            _form = new MainForm(this);
+
+            Core.UnexpectedExit = delegate { Refresh(); };
+
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Items.Add(new ToolStripMenuItem("显示主界面", null, delegate { ShowMain(); }));
+            menu.Items.Add(new ToolStripMenuItem("启动 / 停止代理", null, delegate { ToggleProxy(); }));
+            menu.Items.Add(new ToolStripMenuItem("导入订阅…", null, delegate
+            {
+                using (ImportForm f = new ImportForm(this)) f.ShowDialog();
+            }));
+            menu.Items.Add(new ToolStripMenuItem("打开日志目录", null, delegate
+            {
+                try { Process.Start("explorer.exe", Paths.BaseDir); } catch { }
+            }));
+            menu.Items.Add(new ToolStripSeparator());
+            _miAuto = new ToolStripMenuItem("开机启动 ClashKit", null, delegate { ToggleAutoStart(); });
+            _miAuto.Checked = IsAutoStart();
+            menu.Items.Add(_miAuto);
+
+            _miStartOnLaunch = new ToolStripMenuItem("启动时自动开启代理", null, delegate { ToggleStartOnLaunch(); });
+            _miStartOnLaunch.Checked = Settings.GetInt("StartProxyOnLaunch", 0) == 1;
+            menu.Items.Add(_miStartOnLaunch);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("退出", null, delegate { ExitApp(); }));
+            menu.Opening += delegate
+            {
+                _miAuto.Checked = IsAutoStart();
+                _miStartOnLaunch.Checked = Settings.GetInt("StartProxyOnLaunch", 0) == 1;
+            };
+
+            _iconOn = MakeStateIcon(true);
+            _iconOff = MakeStateIcon(false);
+
+            _tray = new NotifyIcon();
+            _tray.Icon = _iconOff;
+            _tray.Text = "ClashKit";
+            _tray.ContextMenuStrip = menu;
+            _tray.Visible = true;
+            _tray.DoubleClick += delegate { ShowMain(); };
+
+            SystemEvents.SessionEnding += delegate { Cleanup(); };
+            AppDomain.CurrentDomain.ProcessExit += delegate { Cleanup(); };
+
+            if (!startMinimized) _form.Show();
+
+            // 默认启动后是“已停止”状态，由用户点「启动代理」才开始
+            if (autoStart) StartProxy();
+            else Log.Write("启动时默认不开启代理（点「启动代理」开始）");
+            UpdateTray();
+
+            // 默认不在启动时检查订阅更新；只有用户显式打开开关才检查
+            if (Settings.GetInt("CheckUpdateOnStart", 0) == 1) ScheduleAutoUpdate();
+            else Log.Write("启动时不检查订阅更新（默认）");
+        }
+
+        // 托盘图标按运行状态变色
+        private static readonly List<Bitmap> _iconKeepAlive = new List<Bitmap>();
+
+        private static Icon MakeStateIcon(bool running)
+        {
+            Bitmap bmp = new Bitmap(32, 32);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                g.Clear(Color.Transparent);
+
+                Color top = running ? Color.FromArgb(62, 208, 102) : Color.FromArgb(178, 184, 194);
+                Color bottom = running ? Color.FromArgb(22, 120, 58) : Color.FromArgb(126, 134, 146);
+                Rectangle rect = new Rectangle(0, 0, 32, 32);
+                using (System.Drawing.Drawing2D.LinearGradientBrush brush =
+                       new System.Drawing.Drawing2D.LinearGradientBrush(rect, top, bottom, 60f))
+                using (System.Drawing.Drawing2D.GraphicsPath path = RoundedRect(rect, 7))
+                {
+                    g.FillPath(brush, path);
+                }
+                using (Font f = new Font("Segoe UI", 18f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (SolidBrush w = new SolidBrush(Color.White))
+                using (StringFormat sf = new StringFormat())
+                {
+                    sf.Alignment = StringAlignment.Center;
+                    sf.LineAlignment = StringAlignment.Center;
+                    g.DrawString("C", f, w, new RectangleF(0, -1, 32, 32), sf);
+                }
+            }
+            _iconKeepAlive.Add(bmp);
+            return Icon.FromHandle(bmp.GetHicon());
+        }
+
+        private static System.Drawing.Drawing2D.GraphicsPath RoundedRect(Rectangle r, int radius)
+        {
+            System.Drawing.Drawing2D.GraphicsPath p = new System.Drawing.Drawing2D.GraphicsPath();
+            int d = radius * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        public void UpdateTray()
+        {
+            try
+            {
+                bool running = Core.Running;
+                _tray.Icon = running ? _iconOn : _iconOff;
+                string text = running
+                    ? "ClashKit 运行中 :" + Core.ProxyPort + (SystemProxy.On ? " 代理已开" : " 代理已关")
+                    : "ClashKit 已停止";
+                if (text.Length > 63) text = text.Substring(0, 63);
+                _tray.Text = text;
+            }
+            catch { }
+        }
+
+        private static string RunKeyPath { get { return @"Software\Microsoft\Windows\CurrentVersion\Run"; } }
+
+        private static bool IsAutoStart()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKeyPath))
+                {
+                    return k != null && k.GetValue("ClashKit") != null;
+                }
+            }
+            catch { return false; }
+        }
+
+        private void ToggleStartOnLaunch()
+        {
+            try
+            {
+                bool cur = Settings.GetInt("StartProxyOnLaunch", 0) == 1;
+                Settings.Set("StartProxyOnLaunch", cur ? "0" : "1");
+                Log.Write("启动时自动开启代理 = " + (!cur));
+            }
+            catch (Exception ex) { Log.Write("设置启动行为失败：" + ex.Message); }
+        }
+
+        private void ToggleAutoStart()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                {
+                    if (k == null) return;
+                    if (IsAutoStart()) k.DeleteValue("ClashKit", false);
+                    else k.SetValue("ClashKit", "\"" + Application.ExecutablePath + "\" --minimized");
+                }
+                Log.Write("开机启动 ClashKit = " + IsAutoStart());
+            }
+            catch (Exception ex) { Log.Write("设置开机启动失败：" + ex.Message); }
+        }
+
+        private static Bitmap _iconBmp;
+
+        public static Icon MakeIcon()
+        {
+            // 优先用 exe 里嵌入的图标
+            try
+            {
+                Icon embedded = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (embedded != null) return embedded;
+            }
+            catch { }
+
+            _iconBmp = new Bitmap(32, 32);
+            using (Graphics g = Graphics.FromImage(_iconBmp))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(46, 160, 67)))
+                    g.FillEllipse(b, 1, 1, 30, 30);
+                using (Font f = new Font("Segoe UI", 17f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (SolidBrush w = new SolidBrush(Color.White))
+                {
+                    SizeF sz = g.MeasureString("C", f);
+                    g.DrawString("C", f, w, (32 - sz.Width) / 2, (32 - sz.Height) / 2);
+                }
+            }
+            return Icon.FromHandle(_iconBmp.GetHicon());
+        }
+
+        public void ShowMain()
+        {
+            if (_form == null || _form.IsDisposed) _form = new MainForm(this);
+            _form.Show();
+            if (_form.WindowState == FormWindowState.Minimized) _form.WindowState = FormWindowState.Normal;
+            _form.Activate();
+            _form.RefreshNow();
+        }
+
+        public void HideToTray()
+        {
+            _form.Hide();
+            _tray.ShowBalloonTip(1500, "ClashKit", "已最小化到托盘，代理继续运行。", ToolTipIcon.Info);
+        }
+
+        public void StartProxy()
+        {
+            if (Core.Running) return;
+            try
+            {
+                Core.Start();
+                if (!_skipSystemProxy) SystemProxy.Enable(Core.ProxyPort);
+            }
+            catch (Exception ex)
+            {
+                Log.Write("启动失败：" + ex.Message);
+                Core.Stop();
+                if (!_skipSystemProxy) SystemProxy.Disable();
+                if (!Program.BatchMode)
+                {
+                    MessageBox.Show("ClashKit 启动失败：\r\n\r\n" + ex.Message, "ClashKit",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+            Refresh();
+        }
+
+        public void StopProxy()
+        {
+            Core.Stop();
+            SystemProxy.Disable();
+            Refresh();
+        }
+
+        public void ToggleProxy()
+        {
+            if (Core.Running) StopProxy(); else StartProxy();
+        }
+
+        public void ToggleSystemProxy()
+        {
+            if (!Core.Running)
+            {
+                MessageBox.Show("内核没有运行，先点「启动代理」。", "ClashKit",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (SystemProxy.On) SystemProxy.Disable();
+            else SystemProxy.Enable(Core.ProxyPort);
+            Refresh();
+        }
+
+        private void Refresh()
+        {
+            try { if (_form != null && !_form.IsDisposed) _form.RefreshNow(); } catch { }
+            UpdateTray();
+        }
+
+        // 后台线程触发订阅切换时，切回 UI 线程执行
+        public void PostReloadProfile()
+        {
+            try
+            {
+                if (_form != null && !_form.IsDisposed) _form.BeginInvoke((Action)ReloadProfile);
+                else ReloadProfile();
+            }
+            catch { ReloadProfile(); }
+        }
+
+        // 手动更新当前订阅（用户点按钮才走这里）
+        public void UpdateActiveNow()
+        {
+            string active = ProfileStore.ActiveName();
+            if (string.IsNullOrEmpty(active))
+            {
+                MessageBox.Show("当前没有使用 ClashKit 导入的订阅（可能用的是 Clash for Windows 的配置），无法更新。\r\n请先用「导入订阅地址…」或「从文件导入…」。",
+                    "ClashKit", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (string.IsNullOrEmpty(SubscriptionImporter.GetUrl(active)))
+            {
+                MessageBox.Show("这条订阅没有记录地址（例如是从文件导入的），无法在线更新。\r\n请重新导入一次带地址的订阅。",
+                    "ClashKit", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            Log.Write("手动触发订阅更新：" + active);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string message;
+                bool ok = SubscriptionImporter.Update(active, out message);
+                Log.Write("手动更新结果：" + message);
+                try
+                {
+                    if (_form != null && !_form.IsDisposed)
+                    {
+                        _form.BeginInvoke((Action)delegate
+                        {
+                            if (ok) PostReloadProfile();
+                            MessageBox.Show(message, "ClashKit",
+                                MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                        });
+                    }
+                }
+                catch { }
+            });
+        }
+
+        // ---------------- 订阅自动更新 ----------------
+
+        private void ScheduleAutoUpdate()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { Thread.Sleep(5000); } catch { }
+                try { AutoUpdateCheck(); }
+                catch (Exception ex) { Log.Write("自动更新异常：" + ex.Message); }
+            });
+        }
+
+        private void AutoUpdateCheck()
+        {
+            string active = ProfileStore.ActiveName();
+            if (string.IsNullOrEmpty(active)) { Log.Write("未使用导入的订阅，跳过自动更新"); return; }
+
+            string url = SubscriptionImporter.GetUrl(active);
+            if (string.IsNullOrEmpty(url)) { Log.Write("当前订阅没有记录地址，跳过自动更新"); return; }
+
+            int hours = Settings.GetInt("UpdateHours", 24);
+            if (hours <= 0) { Log.Write("自动更新已关闭（UpdateHours=0）"); return; }
+
+            string path = Path.Combine(ProfileStore.Dir, active);
+            if (!File.Exists(path)) return;
+
+            double ageHours = (DateTime.Now - File.GetLastWriteTime(path)).TotalHours;
+            if (ageHours < hours)
+            {
+                Log.Write(string.Format("订阅 {0:0.0} 小时前更新过（阈值 {1} 小时），跳过", ageHours, hours));
+                return;
+            }
+
+            Log.Write("订阅已超过 " + hours + " 小时未更新，开始自动更新");
+            string message;
+            if (SubscriptionImporter.Update(active, out message))
+            {
+                Log.Write("自动更新成功：" + message);
+                PostReloadProfile();
+            }
+            else
+            {
+                Log.Write("自动更新失败：" + message);
+            }
+        }
+
+        // 导入或切换订阅后：重启内核并刷新界面
+        public void ReloadProfile()
+        {
+            bool wasRunning = Core.Running;
+            if (wasRunning) StopProxy();
+            try { if (_form != null && !_form.IsDisposed) _form.ResetGroups(); } catch { }
+            if (wasRunning) StartProxy();
+            Refresh();
+            Log.Write("订阅已切换，内核已按新配置重启=" + wasRunning);
+        }
+
+        public void Cleanup()
+        {
+            if (_exiting) return;
+            _exiting = true;
+            try { Core.Stop(); } catch { }
+            try { SystemProxy.Disable(); } catch { }
+            try { _tray.Visible = false; _tray.Dispose(); } catch { }
+            Log.Write("ClashKit 已退出，代理已清理");
+        }
+
+        public void ExitApp()
+        {
+            Cleanup();
+            try { if (_form != null && !_form.IsDisposed) _form.Dispose(); } catch { }
+            ExitThread();
+        }
+    }
+
+    // ================================================================== 自检
+
+    internal static class SelfTest
+    {
+        public static void Run()
+        {
+            Paths.Ensure();
+            StringBuilder r = new StringBuilder();
+            r.AppendLine("ClashKit selftest @ " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            int ok = 0, fail = 0;
+            Action<string, bool> check = delegate(string name, bool pass)
+            {
+                r.AppendLine((pass ? "[PASS] " : "[FAIL] ") + name);
+                if (pass) ok++; else fail++;
+            };
+
+            CoreRunner core = new CoreRunner();
+            try
+            {
+                string exe = CoreRunner.FindCoreExe();
+                check("找到内核: " + (exe ?? "null"), exe != null);
+
+                string cfg = ConfigBuilder.Build(core.ProxyPort, core.ApiPort);
+                check("生成运行配置", File.Exists(cfg));
+                check("运行配置含 mixed-port", File.ReadAllText(cfg).Contains("mixed-port: " + core.ProxyPort));
+
+                try
+                {
+                    SystemProxy.Disable();
+                    check("初始代理已关闭", SystemProxy.ProxyEnable == 0 && !SystemProxy.PerConnOn());
+                }
+                catch (Exception ex) { check("初始代理已关闭 (" + ex.Message + ")", false); }
+
+                core.Start();
+                check("内核启动且端口监听", CoreRunner.WaitPort(core.ProxyPort, 3000));
+                check("内核进程存活", core.Running);
+                check("控制 API 可访问", ClashApi.Ping(3000));
+
+                List<string> groups = ClashApi.GetGroups();
+                check("读到分组 (" + groups.Count + " 个)", groups.Count > 0);
+                if (groups.Count > 0)
+                {
+                    List<string> nodes = ClashApi.GetNodes(groups[0]);
+                    check("读到节点 (" + nodes.Count + " 个)", nodes.Count > 0);
+                }
+
+                long[] t = ClashApi.GetTraffic();
+                check("流量接口可访问", t != null);
+
+                try
+                {
+                    SystemProxy.Enable(core.ProxyPort);
+                    check("开启后 ProxyEnable=1", SystemProxy.ProxyEnable == 1);
+                    check("开启后 perConn=1", SystemProxy.PerConnOn());
+                }
+                catch (Exception ex) { check("开启系统代理 (" + ex.Message + ")", false); }
+
+                try
+                {
+                    SystemProxy.Disable();
+                    check("关闭后 ProxyEnable=0", SystemProxy.ProxyEnable == 0);
+                    check("关闭后 perConn=0", !SystemProxy.PerConnOn());
+                }
+                catch (Exception ex) { check("关闭系统代理 (" + ex.Message + ")", false); }
+            }
+            catch (Exception ex)
+            {
+                r.AppendLine("[FAIL] 异常: " + ex.Message);
+                fail++;
+            }
+            finally
+            {
+                try { core.Stop(); } catch { }
+                try { SystemProxy.Disable(); } catch { }
+                check("内核已停止", !core.Running);
+                check("端口已释放", !CoreRunner.WaitPort(core.ProxyPort, 800));
+            }
+
+            r.AppendLine("结果: " + ok + " passed, " + fail + " failed");
+            File.WriteAllText(Paths.SelfTestLog, r.ToString(), Encoding.UTF8);
+            Environment.Exit(fail == 0 ? 0 : 1);
+        }
+    }
+
+    // ================================================================== 入口
+
+    internal static class Program
+    {
+        public static bool BatchMode;
+
+        [STAThread]
+        private static void Main(string[] args)
+        {
+            try
+            {
+                Run(args);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    File.WriteAllText(Path.Combine(Path.GetTempPath(), "clashkit-crash.txt"),
+                        DateTime.Now + Environment.NewLine + ex, Encoding.UTF8);
+                }
+                catch { }
+                throw;
+            }
+        }
+
+        // 检查并更新一次（--checkupdate 用，逻辑与启动时一致）
+        private static bool CheckUpdateOnce(out string output)
+        {
+            output = "";
+            if (Settings.GetInt("CheckUpdateOnStart", 0) != 1)
+            {
+                output = "启动时检查更新未开启（CheckUpdateOnStart=0），不做任何请求";
+                return false;
+            }
+            string active = ProfileStore.ActiveName();
+            if (string.IsNullOrEmpty(active)) { output = "当前没有使用导入的订阅"; return false; }
+            string url = SubscriptionImporter.GetUrl(active);
+            if (string.IsNullOrEmpty(url)) { output = "当前订阅没有记录地址"; return false; }
+
+            int hours = Settings.GetInt("UpdateHours", 24);
+            if (hours <= 0) { output = "更新间隔为 0，已关闭"; return false; }
+
+            string path = Path.Combine(ProfileStore.Dir, active);
+            if (!File.Exists(path)) { output = "订阅文件不存在"; return false; }
+
+            double age = (DateTime.Now - File.GetLastWriteTime(path)).TotalHours;
+            if (age < hours)
+            {
+                output = string.Format("订阅 {0:0.0} 小时前更新过（阈值 {1} 小时），跳过", age, hours);
+                return false;
+            }
+
+            string message;
+            bool ok = SubscriptionImporter.Update(active, out message);
+            output = message;
+            return ok;
+        }
+
+        private static void Run(string[] args)
+        {
+            BatchMode = args.Length >= 1 &&
+                        (args[0] == "--selftest" || args[0] == "--screenshot" || args[0] == "--watch" ||
+                         args[0] == "--import" || args[0] == "--update" || args[0] == "--import-file" ||
+                         args[0] == "--checkupdate");
+
+            if (args.Length >= 2 && args[0] == "--watch")
+            {
+                int pid;
+                if (int.TryParse(args[1], out pid)) Watchdog.Run(pid);
+                return;
+            }
+            if (args.Length >= 1 && args[0] == "--selftest")
+            {
+                SelfTest.Run();
+                return;
+            }
+
+            // 命令行导入订阅：ClashKit.exe --import <url> [备注名]
+            if (args.Length >= 2 && args[0] == "--import")
+            {
+                string msg;
+                string saved = SubscriptionImporter.Import(args[1], args.Length >= 3 ? args[2] : "", out msg);
+                Log.Write("命令行导入：" + msg);
+                Console.WriteLine(msg);
+                Environment.Exit(saved != null ? 0 : 1);
+                return;
+            }
+
+            // 命令行从文件导入：ClashKit.exe --import-file <路径> [备注名]
+            if (args.Length >= 2 && args[0] == "--import-file")
+            {
+                string msg;
+                string saved = SubscriptionImporter.ImportFile(args[1], args.Length >= 3 ? args[2] : "", out msg);
+                Log.Write("命令行从文件导入：" + msg);
+                Console.WriteLine(msg);
+                Environment.Exit(saved != null ? 0 : 1);
+                return;
+            }
+
+            // 命令行检查一次订阅更新：ClashKit.exe --checkupdate
+            if (args.Length >= 1 && args[0] == "--checkupdate")
+            {
+                string output;
+                bool changed = CheckUpdateOnce(out output);
+                Console.WriteLine(output);
+                Log.Write("命令行检查更新：" + output + "（changed=" + changed + "）");
+                Environment.Exit(changed ? 0 : 2);
+                return;
+            }
+
+            // 命令行更新某条订阅：ClashKit.exe --update <文件名>
+            if (args.Length >= 2 && args[0] == "--update")
+            {
+                string msg;
+                bool ok = SubscriptionImporter.Update(args[1], out msg);
+                Log.Write("命令行更新：" + msg);
+                Console.WriteLine(msg);
+                Environment.Exit(ok ? 0 : 1);
+                return;
+            }
+
+            bool startMinimized = args.Length >= 1 && args[0] == "--minimized";
+
+            bool created;
+            string mutexName = BatchMode ? "ClashKit.SingleInstance.Batch" : "ClashKit.SingleInstance";
+            using (Mutex mtx = new Mutex(true, mutexName, out created))
+            {
+                if (!created)
+                {
+                    if (!BatchMode)
+                    {
+                        MessageBox.Show("ClashKit 已经在运行了（看右下角托盘）。", "ClashKit",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                    return;
+                }
+
+                Paths.Ensure();
+                Log.Write("ClashKit 启动");
+
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+
+                // 截图模式：起内核、渲染界面、存图、退出（不碰系统代理）
+                if (args.Length >= 2 && args[0] == "--screenshot")
+                {
+                    string outPath = args[1];
+                    bool withDelayTest = args.Length >= 3 && args[2] == "test";
+                    bool stoppedOnly = args.Length >= 3 && args[2] == "stopped";
+                    KitContext shot = new KitContext(false, true, !stoppedOnly);
+                    shot.Form.Shown += delegate
+                    {
+                        DateTime started = DateTime.Now;
+
+                        if (withDelayTest)
+                        {
+                            System.Windows.Forms.Timer t0 = new System.Windows.Forms.Timer();
+                            t0.Interval = 2500;
+                            t0.Tick += delegate
+                            {
+                                t0.Stop();
+                                try { shot.Form.StartDelayTest(); } catch { }
+                            };
+                            t0.Start();
+                        }
+
+                        System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+                        t.Interval = 1500;
+                        t.Tick += delegate
+                        {
+                            double elapsed = (DateTime.Now - started).TotalSeconds;
+                            if (elapsed < 4) return;
+                            if (withDelayTest && elapsed < 75)
+                            {
+                                if (shot.Form.IsTesting) return;
+                                if (shot.Form.DelayCount == 0 && shot.Form.NodeCount > 0) return;
+                            }
+                            t.Stop();
+                            try
+                            {
+                                shot.Form.TopMost = true;
+                                shot.Form.Activate();
+                                Application.DoEvents();
+                                Thread.Sleep(500);
+                                Rectangle r = shot.Form.Bounds;
+                                Bitmap bmp = new Bitmap(r.Width, r.Height);
+                                using (Graphics g = Graphics.FromImage(bmp))
+                                {
+                                    g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
+                                }
+                                bmp.Save(outPath, System.Drawing.Imaging.ImageFormat.Png);
+                                Log.Write("截图已保存 " + outPath);
+                            }
+                            catch (Exception ex)
+                            {
+                                try { File.WriteAllText(outPath + ".err.txt", ex.ToString()); } catch { }
+                            }
+                            shot.ExitApp();
+                        };
+                        t.Start();
+                    };
+                    Application.Run(shot);
+                    return;
+                }
+
+                try
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = Application.ExecutablePath,
+                        Arguments = "--watch " + Process.GetCurrentProcess().Id,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    });
+                }
+                catch (Exception ex) { Log.Write("看门狗启动失败：" + ex.Message); }
+
+                Application.Run(new KitContext(startMinimized, false, Settings.GetInt("StartProxyOnLaunch", 0) == 1));
+            }
+        }
+    }
+}
