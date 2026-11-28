@@ -78,7 +78,57 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 | `--screenshot <png> [test|stopped]` | 渲染界面存图（调试） |
 | `--watch <pid>` | 看门狗（主程序自动拉起） |
 
-## 常见坑
+## 6. 版本与发布
+
+**版本号唯一来源**：仓库根目录的 `VERSION` 文件（形如 `1.1.0`）。
+安装器的版本显示、产物文件名、注册表 `DisplayVersion` 都从它来（构建时生成 `build\BuildInfo.g.cs`）。
+
+### 一键发布
+
+```powershell
+# 升版本 + 打包 + 提交 + 打 tag + 推送
+.\scripts\release.ps1 -Version 1.1.0
+
+# 用当前版本重新打包并发布（不升版本）
+.\scripts\release.ps1
+
+# 只本地提交和打 tag，不推送
+.\scripts\release.ps1 -Version 1.1.0 -NoPush
+
+# 已经手动打过包，跳过打包
+.\scripts\release.ps1 -NoBuild
+```
+
+`-Version` 会同时更新 `VERSION` 并在 `docs\CHANGELOG.md` 顶部插入该版本的骨架（记得补内容）。
+
+### 自动打包钩子
+
+```powershell
+.\scripts\install-hooks.ps1
+```
+
+安装后，**每次 commit** 会检查：
+
+| 情况 | 行为 |
+|---|---|
+| `VERSION` 与最近 tag 不同（= 打了新版本） | 自动跑 `build-installer.ps1`，失败则中止提交 |
+| `dist\ClashKit-Setup-<版本>.exe` 不存在 | 同上 |
+| 版本没变且包存在 | 什么都不做 |
+| `vendor\` 缺内核 | 只提示，不阻塞提交 |
+
+临时跳过：`CLASHKIT_SKIP_BUILD=1 git commit ...`
+
+### 产物位置
+
+```
+dist\ClashKit-Setup-<版本>.exe        安装包（单文件）
+dist\ClashKit-Portable-<版本>.zip     便携版
+```
+
+`dist/` 在 `.gitignore` 里，不进仓库（28MB 会明显拖慢 clone）。
+对外分发请把安装包传到 **GitHub Releases**。
+
+## 7. 常见坑
 
 **1. PowerShell 5.1 把无 BOM 的 .ps1 当 GBK 读**
 

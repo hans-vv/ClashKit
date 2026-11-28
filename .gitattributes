@@ -1,0 +1,11 @@
+# 默认按文本处理，检出时用系统换行
+* text=auto
+
+# shell 钩子必须是 LF
+scripts/hooks/* text eol=lf
+
+# 二进制
+*.png binary
+*.ico binary
+*.exe binary
+*.zip binary

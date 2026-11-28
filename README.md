@@ -88,6 +88,17 @@ ClashKit/
 - 为什么用 `WaitForExit` 看门狗而不是定时轮询
 - 订阅端 IP 鉴权导致的 403 与「从文件导入」的由来
 
+## 版本与发布
+
+版本号唯一来源：仓库根目录 `VERSION`。产物输出到 `dist\`（已在 `.gitignore` 中）。
+
+```powershell
+.\scripts\release.ps1 -Version 1.1.0   # 升版本 + 打包 + 提交 + tag + 推送
+.\scripts\install-hooks.ps1            # 安装钩子：版本变化时 commit 前自动打包
+```
+
+详见 [docs/BUILD.md](docs/BUILD.md)。
+
 ## 系统要求
 
 - Windows 10 / 11 x64

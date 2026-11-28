@@ -16,7 +16,9 @@ namespace ClashKitSetup
     internal static class Program
     {
         public const string AppName = "ClashKit";
-        public const string Version = "1.0.0";
+
+        // 版本号来自构建时生成的 BuildInfo.g.cs（内容取自仓库根目录的 VERSION 文件）
+        public static string Version { get { return BuildInfo.Version; } }
         public const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ClashKit";
 
         public static string DefaultDir

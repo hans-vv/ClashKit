@@ -1,0 +1,49 @@
+#!/bin/sh
+# ClashKit pre-commit 钩子
+#
+# 作用：当 VERSION 发生变化（即打了新版本），或 dist/ 里缺少当前版本的安装包时，
+#       自动跑一次 scripts/build-installer.ps1，保证 dist/ 里始终是最新包。
+#
+# 跳过方式：
+#   CLASHKIT_SKIP_BUILD=1 git commit ...
+#
+# 安装：powershell -File scripts/install-hooks.ps1
+
+set -u
+
+if [ "${CLASHKIT_SKIP_BUILD:-}" = "1" ]; then
+    exit 0
+fi
+
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+cd "$ROOT" || exit 0
+
+[ -f VERSION ] || exit 0
+
+VERSION=$(tr -d '\r\n' < VERSION)
+LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
+[ -z "$LAST_TAG" ] && LAST_TAG="none"
+
+PKG="dist/ClashKit-Setup-$VERSION.exe"
+
+# 版本没变、包也在 -> 什么都不做
+if [ "$VERSION" = "$LAST_TAG" ] && [ -f "$PKG" ]; then
+    exit 0
+fi
+
+# 没有内核依赖时只提示，不阻塞提交
+if [ ! -d vendor ] || [ ! -f vendor/mihomo.exe ]; then
+    echo "[pre-commit] 跳过打包：vendor/ 缺少内核（先运行 scripts/fetch-core.ps1）"
+    exit 0
+fi
+
+echo "[pre-commit] VERSION=$VERSION（最近 tag=${LAST_TAG}），自动打包安装包…"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts/build-installer.ps1"
+if [ $? -ne 0 ]; then
+    echo "[pre-commit] 打包失败，提交已中止。"
+    echo "[pre-commit] 可用 CLASHKIT_SKIP_BUILD=1 git commit ... 跳过。"
+    exit 1
+fi
+
+echo "[pre-commit] 打包完成：$PKG"
+exit 0
