@@ -267,6 +267,9 @@ namespace ClashKitSetup
             if (log == null) log = delegate { };
             if (progress == null) progress = delegate { };
 
+            // 统一成完整路径：避免 8.3 短名（如 ADMINI~1）导致后续前缀校验误判
+            dir = Path.GetFullPath(dir).TrimEnd('\\');
+
             Directory.CreateDirectory(dir);
 
             // 1. 结束正在运行的实例（避免文件占用）
