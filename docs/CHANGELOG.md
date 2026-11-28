@@ -2,6 +2,19 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.1] - 2026-11-29
+
+### 修复
+
+- **卸载器误删快捷方式**：原来按文件名 `ClashKit*.lnk` 通配删除，卸载临时安装时会连带删掉正式安装的桌面/开始菜单快捷方式。
+  现在读取 `.lnk` 的 `TargetPath`，只有目标位于本次卸载目录下才删除。
+- **CI 打包失败（CS1566）**：`/resource:"…",payload` 在 PowerShell 7 下不展开变量，
+  改为参数数组传参，5.1 与 7 行为一致。
+
+### 新增
+
+- GitHub Actions（`.github/workflows/build.yml`）：push 编译并上传 artifact；tag 推送时自动打包并附加到 Release。
+
 ## [1.1.0] - 2026-11-29
 
 ### 新增
