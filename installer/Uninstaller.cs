@@ -170,6 +170,8 @@ namespace ClashKitUninstall
 
         private static void RemoveShortcuts()
         {
+            // 只删除「指向本次安装目录」的快捷方式，避免误删其它安装（例如测试用的临时目录）建的同名快捷方式
+            string selfDir = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory).TrimEnd('\\') + "\\";
             string[] dirs = new string[]
             {
                 Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
@@ -183,10 +185,37 @@ namespace ClashKitUninstall
                     if (!Directory.Exists(d)) continue;
                     foreach (string f in Directory.GetFiles(d, "ClashKit*.lnk", SearchOption.AllDirectories))
                     {
-                        try { File.Delete(f); } catch { }
+                        try
+                        {
+                            string target = GetShortcutTarget(f);
+                            if (string.IsNullOrEmpty(target)) continue;
+                            if (!Path.GetFullPath(target).StartsWith(selfDir, StringComparison.OrdinalIgnoreCase)) continue;
+                            File.Delete(f);
+                        }
+                        catch { }
                     }
                 }
                 catch { }
+            }
+        }
+
+        private static string GetShortcutTarget(string lnkPath)
+        {
+            object shell = null;
+            object sc = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("WScript.Shell");
+                if (t == null) return null;
+                shell = Activator.CreateInstance(t);
+                sc = t.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+                return (string)sc.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty, null, sc, null);
+            }
+            catch { return null; }
+            finally
+            {
+                try { if (sc != null) Marshal.ReleaseComObject(sc); } catch { }
+                try { if (shell != null) Marshal.ReleaseComObject(shell); } catch { }
             }
         }
 
