@@ -18,7 +18,7 @@
 > 安装包放在 **Releases** 页面，不在源码树里（28MB 不进 git，clone 更快）。
 > 只有源码、没有 exe 时，用上面的 Releases 链接，或到 **Actions** 页面下载构建产物。
 
-![已停止](docs/images/ui-stopped.png)
+![默认折叠](docs/images/ui-collapsed.png)
 
 ## 特性
 
@@ -30,10 +30,11 @@
 - **两处代理状态同步**：`ProxyEnable` 与「按连接代理」的 `perConn` 标志位一起清，不留僵尸代理
 - **订阅管理**：URL 导入、本地文件导入、手动「立即更新」、可选启动时检查、失败不破坏现有配置
 - **节点体验**：分组切换、全部测速（4 并发）、按延迟自动排序、每行「启用」按钮
+- **日志可折叠**：默认收起（省空间），点「展开 ▾」随时看内核与操作日志
 - **自带 Mihomo 内核**：支持新版订阅格式（`GEOSITE`、`hosts` 列表、`nameserver-policy` 列表）
 - **单文件安装包**：28MB，当前用户安装、无需管理员，不含任何订阅信息
 
-![运行中](docs/images/ui-running.png)
+![展开日志](docs/images/ui-expanded.png)
 
 ## 快速开始
 

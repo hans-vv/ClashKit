@@ -21,6 +21,7 @@ param(
     [switch]$NoBuild,
     [switch]$Publish,
     [switch]$DryRun,
+    [switch]$AllowDirty,
     [string]$Proxy = ''
 )
 
@@ -288,6 +289,17 @@ $zip   = Join-Path $root ("dist\ClashKit-Portable-{0}.zip" -f $ver)
 if (-not (Test-Path $setup)) { throw "找不到安装包：$setup" }
 
 # ------------------------------------------------------------------ 3. 提交 + tag
+
+# 护栏：本脚本只提交 VERSION / CHANGELOG，其它改动如果没提交，就不会包含进 tag 里
+$others = @(git status --porcelain | Where-Object { $_ -notmatch 'VERSION$' -and $_ -notmatch 'docs/CHANGELOG\.md$' })
+if ($others.Count -gt 0) {
+    Write-Host '警告：以下改动尚未提交，不会包含在 tag 里：' -ForegroundColor Yellow
+    foreach ($o in $others) { Write-Host ("  " + $o.Trim()) -ForegroundColor Yellow }
+    if (-not $AllowDirty) {
+        throw '工作区有未提交改动：请先提交，或用 -AllowDirty 明确忽略'
+    }
+}
+
 $dirty = git status --porcelain VERSION docs/CHANGELOG.md
 if ($dirty) {
     git add VERSION docs/CHANGELOG.md 2>&1 | Out-Null

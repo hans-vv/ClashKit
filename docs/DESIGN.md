@@ -370,6 +370,7 @@ UpdateHours=24                              ; 检查间隔（小时）
 CheckUpdateOnStart=0                        ; 启动时是否检查
 StartProxyOnLaunch=0                        ; 启动时是否直接开代理
 CloseAction=ask                             ; 关闭窗口行为：ask / tray / exit
+LogExpanded=0                               ; 日志面板是否展开（0 折叠 / 1 展开）
 ```
 
 ### 9.2 环境变量（测试/便携用）

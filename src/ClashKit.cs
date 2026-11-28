@@ -1,4 +1,4 @@
-// ClashKit - Clash 内核 + 系统代理管理器（带图形界面）
+﻿// ClashKit - Clash 内核 + 系统代理管理器（带图形界面）
 // 设计目标：代理的开启/清理与进程生命周期严格绑定，退出即清理，不依赖轮询。
 //
 // 运行模式：
@@ -11,6 +11,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -1302,6 +1303,7 @@ namespace ClashKit
         private readonly Label _lblStatus;
         private readonly Label _lblAddr;
         private readonly Panel _dot;
+        private readonly Panel _pill;
         private readonly Button _btnPower;
         private readonly Button _btnProxy;
         private readonly ComboBox _cmbMode;
@@ -1311,6 +1313,7 @@ namespace ClashKit
         private readonly Panel _nodeList;
         private readonly Button _btnDelay;
         private readonly Label _lblNodeHint;
+        private readonly Panel _cardNode;
 
         private readonly List<string> _nodes = new List<string>();
         private readonly Dictionary<string, int> _delays = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -1320,7 +1323,13 @@ namespace ClashKit
         private readonly Label _lblUp;
         private readonly Label _lblDown;
         private readonly Label _lblTotal;
+        private readonly Label _footer;
         private readonly TextBox _txtLog;
+        private readonly Panel _logWrap;
+        private readonly Panel _cardLog;
+        private readonly Button _btnLogToggle;
+        private readonly Button _btnClear;
+        private bool _logOpen;
 
         private readonly System.Windows.Forms.Timer _timer;
         private readonly System.Windows.Forms.Timer _slowTimer;
@@ -1358,31 +1367,40 @@ namespace ClashKit
             // ---------- 顶部标题区 ----------
             Panel header = new Panel();
             header.Location = new Point(0, 0);
-            header.Size = new Size(780, 78);
+            header.Size = new Size(780, 84);
             header.BackColor = Color.White;
             header.Paint += delegate(object s, PaintEventArgs e)
             {
-                using (Pen pen = new Pen(Line)) e.Graphics.DrawLine(pen, 0, 77, 780, 77);
+                using (SolidBrush bar = new SolidBrush(Accent)) e.Graphics.FillRectangle(bar, 0, 0, 780, 3);
+                using (Pen pen = new Pen(Line)) e.Graphics.DrawLine(pen, 0, 83, 780, 83);
             };
             Controls.Add(header);
 
-            Label logo = MakeLabel("ClashKit", 20, 14, 200, 30, new Font("Microsoft YaHei UI", 17f, FontStyle.Bold), TextMain);
+            Label logo = MakeLabel("ClashKit", 20, 14, 240, 30, new Font("Microsoft YaHei UI", 17f, FontStyle.Bold), TextMain);
             header.Controls.Add(logo);
 
+            _pill = new Panel();
+            _pill.Location = new Point(20, 47);
+            _pill.Size = new Size(268, 28);
+            _pill.BackColor = Color.FromArgb(243, 244, 246);
+            _pill.Region = new Region(RoundPath(new Rectangle(0, 0, 268, 28), 14));
+            header.Controls.Add(_pill);
+
             _dot = new Panel();
-            _dot.Location = new Point(22, 50);
-            _dot.Size = new Size(9, 9);
+            _dot.Location = new Point(12, 10);
+            _dot.Size = new Size(8, 8);
             _dot.BackColor = Color.Gray;
-            header.Controls.Add(_dot);
+            _dot.Region = new Region(RoundPath(new Rectangle(0, 0, 8, 8), 4));
+            _pill.Controls.Add(_dot);
 
-            _lblStatus = MakeLabel("已停止", 38, 43, 420, 22, new Font("Microsoft YaHei UI", 10f), TextSub);
-            header.Controls.Add(_lblStatus);
+            _lblStatus = MakeLabel("已停止", 26, 4, 230, 20, new Font("Microsoft YaHei UI", 9f), TextSub);
+            _pill.Controls.Add(_lblStatus);
 
-            _lblAddr = MakeLabel("", 470, 43, 200, 22, new Font("Consolas", 9f), TextSub);
+            _lblAddr = MakeLabel("", 430, 50, 170, 22, new Font("Consolas", 9f), TextSub);
             _lblAddr.TextAlign = ContentAlignment.MiddleRight;
             header.Controls.Add(_lblAddr);
 
-            Button btnMin = MakeButton("最小化到托盘", 610, 20, 148, 30, Color.FromArgb(240, 242, 245), TextSub, delegate
+            Button btnMin = MakeButton("最小化到托盘", 612, 24, 148, 32, Color.FromArgb(244, 246, 249), TextSub, delegate
             {
                 _ctx.HideToTray();
             });
@@ -1391,14 +1409,14 @@ namespace ClashKit
             header.Controls.Add(btnMin);
 
             // ---------- 左侧控制卡 ----------
-            Panel cardCtl = MakeCard(20, 96, 330, 262);
-            cardCtl.Controls.Add(MakeLabel("控制", 18, 14, 100, 24, new Font("Microsoft YaHei UI", 11f, FontStyle.Bold), TextMain));
+            Panel cardCtl = MakeCard(20, 100, 330, 268);
+            cardCtl.Controls.Add(MakeLabel("控制", 18, 12, 100, 24, new Font("Microsoft YaHei UI", 11f, FontStyle.Bold), TextMain));
 
-            _btnPower = MakeButton("启动代理", 18, 52, 294, 46, Accent, Color.White, delegate { _ctx.ToggleProxy(); });
-            _btnPower.Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold);
+            _btnPower = MakeButton("启动代理", 18, 46, 294, 50, Accent, Color.White, delegate { _ctx.ToggleProxy(); });
+            _btnPower.Font = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold);
             cardCtl.Controls.Add(_btnPower);
 
-            _btnProxy = MakeButton("系统代理：已关闭", 18, 110, 294, 38, Color.FromArgb(240, 242, 245), TextMain, delegate
+            _btnProxy = MakeButton("系统代理：已关闭", 18, 106, 294, 38, Color.FromArgb(246, 248, 250), TextMain, delegate
             {
                 _ctx.ToggleSystemProxy();
             });
@@ -1406,34 +1424,34 @@ namespace ClashKit
             _btnProxy.FlatAppearance.BorderColor = Line;
             cardCtl.Controls.Add(_btnProxy);
 
-            cardCtl.Controls.Add(MakeLabel("模式", 18, 166, 60, 24, new Font("Microsoft YaHei UI", 9f), TextSub));
+            cardCtl.Controls.Add(MakeLabel("模式", 18, 158, 60, 24, new Font("Microsoft YaHei UI", 9f), TextSub));
             _cmbMode = new ComboBox();
             _cmbMode.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbMode.Location = new Point(70, 162);
+            _cmbMode.Location = new Point(70, 154);
             _cmbMode.Size = new Size(150, 26);
             _cmbMode.Items.AddRange(new object[] { "规则 (rule)", "全局 (global)", "直连 (direct)" });
             _cmbMode.SelectedIndex = 0;
             _cmbMode.SelectedIndexChanged += delegate { ApplyMode(); };
             cardCtl.Controls.Add(_cmbMode);
 
-            Button btnFolder = MakeButton("目录", 236, 161, 76, 28, Color.FromArgb(240, 242, 245), TextSub, delegate { OpenFolder(); });
+            Button btnFolder = MakeButton("目录", 236, 153, 76, 28, Color.FromArgb(244, 246, 249), TextSub, delegate { OpenFolder(); });
             btnFolder.FlatAppearance.BorderSize = 1;
             btnFolder.FlatAppearance.BorderColor = Line;
             cardCtl.Controls.Add(btnFolder);
 
-            Button btnImport = MakeButton("导入订阅地址…", 18, 192, 178, 26, Color.FromArgb(240, 242, 245), TextMain, delegate { OpenImport(); });
+            Button btnImport = MakeButton("导入订阅地址…", 18, 190, 178, 28, Color.FromArgb(244, 246, 249), TextMain, delegate { OpenImport(); });
             btnImport.FlatAppearance.BorderSize = 1;
             btnImport.FlatAppearance.BorderColor = Line;
             cardCtl.Controls.Add(btnImport);
 
-            Button btnUpdate = MakeButton("立即更新", 202, 192, 110, 26, Color.FromArgb(240, 242, 245), TextMain, delegate { _ctx.UpdateActiveNow(); });
+            Button btnUpdate = MakeButton("立即更新", 202, 190, 110, 28, Color.FromArgb(244, 246, 249), TextMain, delegate { _ctx.UpdateActiveNow(); });
             btnUpdate.FlatAppearance.BorderSize = 1;
             btnUpdate.FlatAppearance.BorderColor = Line;
             cardCtl.Controls.Add(btnUpdate);
 
             _chkAuto = new CheckBox();
             _chkAuto.Text = "启动时检查订阅更新（默认关闭）";
-            _chkAuto.Location = new Point(18, 224);
+            _chkAuto.Location = new Point(18, 228);
             _chkAuto.Size = new Size(294, 22);
             _chkAuto.ForeColor = TextSub;
             _chkAuto.FlatStyle = FlatStyle.System;
@@ -1443,71 +1461,86 @@ namespace ClashKit
             Controls.Add(cardCtl);
 
             // ---------- 右侧节点卡 ----------
-            Panel cardNode = MakeCard(362, 96, 398, 262);
-            cardNode.Controls.Add(MakeLabel("节点", 18, 14, 100, 24, new Font("Microsoft YaHei UI", 11f, FontStyle.Bold), TextMain));
+            _cardNode = MakeCard(362, 100, 398, 268);
+            _cardNode.Controls.Add(MakeLabel("节点", 18, 12, 100, 24, new Font("Microsoft YaHei UI", 11f, FontStyle.Bold), TextMain));
 
-            cardNode.Controls.Add(MakeLabel("分组", 18, 50, 44, 24, new Font("Microsoft YaHei UI", 9f), TextSub));
+            _cardNode.Controls.Add(MakeLabel("分组", 18, 50, 44, 24, new Font("Microsoft YaHei UI", 9f), TextSub));
             _cmbGroup = new ComboBox();
             _cmbGroup.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbGroup.Location = new Point(62, 46);
             _cmbGroup.Size = new Size(200, 26);
             _cmbGroup.SelectedIndexChanged += delegate { LoadNodes(); };
-            cardNode.Controls.Add(_cmbGroup);
+            _cardNode.Controls.Add(_cmbGroup);
 
-            _btnDelay = MakeButton("全部测速", 270, 46, 108, 28, Color.FromArgb(240, 242, 245), TextMain, delegate { TestAllDelays(); });
+            _btnDelay = MakeButton("全部测速", 270, 46, 108, 28, Color.FromArgb(244, 246, 249), TextMain, delegate { TestAllDelays(); });
             _btnDelay.FlatAppearance.BorderSize = 1;
             _btnDelay.FlatAppearance.BorderColor = Line;
-            cardNode.Controls.Add(_btnDelay);
+            _cardNode.Controls.Add(_btnDelay);
 
             _nodeList = new Panel();
-            _nodeList.Location = new Point(18, 84);
-            _nodeList.Size = new Size(360, 156);
+            _nodeList.Location = new Point(18, 86);
+            _nodeList.Size = new Size(362, 156);
             _nodeList.BackColor = Color.White;
             _nodeList.AutoScroll = true;
-            _nodeList.BorderStyle = BorderStyle.FixedSingle;
-            cardNode.Controls.Add(_nodeList);
+            _cardNode.Controls.Add(_nodeList);
 
-            _lblNodeHint = MakeLabel("当前：-", 18, 244, 360, 18, new Font("Microsoft YaHei UI", 8.5f), TextSub);
-            cardNode.Controls.Add(_lblNodeHint);
-            Controls.Add(cardNode);
+            _lblNodeHint = MakeLabel("当前：-", 18, 244, 362, 18, new Font("Microsoft YaHei UI", 8.5f), TextSub);
+            _cardNode.Controls.Add(_lblNodeHint);
+            Controls.Add(_cardNode);
 
             // ---------- 流量卡 ----------
-            Panel cardFlow = MakeCard(20, 370, 740, 84);
-            cardFlow.Controls.Add(MakeLabel("流量", 18, 12, 100, 22, new Font("Microsoft YaHei UI", 10f, FontStyle.Bold), TextMain));
-            _lblUp = MakeLabel("↑ 0 B/s", 18, 44, 150, 26, new Font("Consolas", 13f, FontStyle.Bold), Accent);
-            _lblDown = MakeLabel("↓ 0 B/s", 188, 44, 160, 26, new Font("Consolas", 13f, FontStyle.Bold), Color.FromArgb(48, 120, 210));
-            _lblTotal = MakeLabel("", 380, 50, 340, 22, new Font("Consolas", 9f), TextSub);
+            Panel cardFlow = MakeCard(20, 380, 740, 88);
+            cardFlow.Controls.Add(MakeLabel("流量", 18, 10, 100, 22, new Font("Microsoft YaHei UI", 10f, FontStyle.Bold), TextMain));
+            _lblUp = MakeLabel("↑ 0 B/s", 18, 38, 160, 30, new Font("Consolas", 14f, FontStyle.Bold), Accent);
+            _lblDown = MakeLabel("↓ 0 B/s", 190, 38, 170, 30, new Font("Consolas", 14f, FontStyle.Bold), Color.FromArgb(48, 120, 210));
+            _lblTotal = MakeLabel("", 380, 46, 340, 22, new Font("Consolas", 9f), TextSub);
             _lblTotal.TextAlign = ContentAlignment.MiddleRight;
             cardFlow.Controls.Add(_lblUp);
             cardFlow.Controls.Add(_lblDown);
             cardFlow.Controls.Add(_lblTotal);
             Controls.Add(cardFlow);
 
-            // ---------- 日志卡 ----------
-            Panel cardLog = MakeCard(20, 466, 740, 168);
-            cardLog.Controls.Add(MakeLabel("日志", 18, 12, 100, 22, new Font("Microsoft YaHei UI", 10f, FontStyle.Bold), TextMain));
-            Button btnClear = MakeButton("清空", 664, 10, 58, 26, Color.FromArgb(240, 242, 245), TextSub, delegate { _txtLog.Clear(); });
-            btnClear.FlatAppearance.BorderSize = 1;
-            btnClear.FlatAppearance.BorderColor = Line;
-            cardLog.Controls.Add(btnClear);
+            // ---------- 日志卡（默认折叠）----------
+            _cardLog = MakeCard(20, 480, 740, 168);
+
+            Label lblLogTitle = MakeLabel("日志", 18, 12, 100, 24, new Font("Microsoft YaHei UI", 10f, FontStyle.Bold), TextMain);
+            _cardLog.Controls.Add(lblLogTitle);
+
+            _btnLogToggle = MakeButton("展开 ▾", 572, 10, 84, 28, Color.FromArgb(244, 246, 249), TextSub, delegate { ToggleLog(); });
+            _btnLogToggle.FlatAppearance.BorderSize = 1;
+            _btnLogToggle.FlatAppearance.BorderColor = Line;
+            _cardLog.Controls.Add(_btnLogToggle);
+
+            _btnClear = MakeButton("清空", 664, 10, 58, 28, Color.FromArgb(244, 246, 249), TextSub, delegate { _txtLog.Clear(); });
+            _btnClear.FlatAppearance.BorderSize = 1;
+            _btnClear.FlatAppearance.BorderColor = Line;
+            _cardLog.Controls.Add(_btnClear);
+
+            _logWrap = new Panel();
+            _logWrap.Location = new Point(18, 44);
+            _logWrap.Size = new Size(704, 108);
+            _logWrap.BackColor = Color.FromArgb(23, 25, 29);
+            _logWrap.Region = new Region(RoundPath(new Rectangle(0, 0, 704, 108), 8));
+            _cardLog.Controls.Add(_logWrap);
 
             _txtLog = new TextBox();
-            _txtLog.Location = new Point(18, 42);
-            _txtLog.Size = new Size(704, 112);
+            _txtLog.Location = new Point(10, 8);
+            _txtLog.Size = new Size(684, 92);
             _txtLog.Multiline = true;
             _txtLog.ReadOnly = true;
             _txtLog.ScrollBars = ScrollBars.Vertical;
             _txtLog.WordWrap = false;
             _txtLog.Font = new Font("Consolas", 8.5f);
-            _txtLog.BackColor = Color.FromArgb(250, 251, 252);
-            _txtLog.BorderStyle = BorderStyle.FixedSingle;
-            cardLog.Controls.Add(_txtLog);
-            Controls.Add(cardLog);
+            _txtLog.BackColor = Color.FromArgb(23, 25, 29);
+            _txtLog.ForeColor = Color.FromArgb(214, 222, 232);
+            _txtLog.BorderStyle = BorderStyle.None;
+            _logWrap.Controls.Add(_txtLog);
+            Controls.Add(_cardLog);
 
             // ---------- 底部提示 ----------
-            Label footer = MakeLabel("关闭窗口 = 退出并立即清理系统代理；要常驻请点「最小化到托盘」。", 22, 650, 720, 22,
+            _footer = MakeLabel("关闭窗口会询问：最小化到托盘继续运行，或退出并立即清理代理。", 22, 660, 720, 22,
                 new Font("Microsoft YaHei UI", 8.5f), TextSub);
-            Controls.Add(footer);
+            Controls.Add(_footer);
 
             _timer = new System.Windows.Forms.Timer();
             _timer.Interval = 1000;
@@ -1529,10 +1562,57 @@ namespace ClashKit
                 }
             };
 
+            _logOpen = Settings.GetInt("LogExpanded", 0) == 1;
+            ApplyLogLayout();
+
             RefreshUi();
         }
 
+        // ---------------------------------------------------------- 日志面板展开/折叠
+
+        private void ToggleLog()
+        {
+            _logOpen = !_logOpen;
+            Settings.Set("LogExpanded", _logOpen ? "1" : "0");
+            ApplyLogLayout();
+        }
+
+        // 折叠时把日志卡压成一条标题栏，省下的高度给节点列表，窗口同步变矮
+        private void ApplyLogLayout()
+        {
+            int nodeH = _logOpen ? 268 : 368;
+            _cardNode.Height = nodeH;
+            _nodeList.Height = nodeH - 112;
+            _lblNodeHint.Top = nodeH - 24;
+
+            _cardLog.Height = _logOpen ? 168 : 48;
+            _logWrap.Visible = _logOpen;
+            _btnClear.Visible = _logOpen;
+            _btnLogToggle.Text = _logOpen ? "收起 ▴" : "展开 ▾";
+
+            int formH = _logOpen ? 700 : 580;
+            if (ClientSize.Height != formH) ClientSize = new Size(780, formH);
+            _footer.Top = _logOpen ? 660 : 540;
+
+            RebuildNodeList();   // 空态占位要跟着新高度重新居中
+            if (IsHandleCreated) { Update(); Refresh(); }
+        }
+
         // ---------------------------------------------------------- 小工具
+
+        internal static GraphicsPath RoundPath(Rectangle r, int radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            int d = Math.Max(1, radius * 2);
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
 
         private static Panel MakeCard(int x, int y, int w, int h)
         {
@@ -1540,9 +1620,17 @@ namespace ClashKit
             p.Location = new Point(x, y);
             p.Size = new Size(w, h);
             p.BackColor = Card;
+            p.Region = new Region(RoundPath(new Rectangle(0, 0, w, h), 10));
             p.Paint += delegate(object s, PaintEventArgs e)
             {
-                using (Pen pen = new Pen(Line)) e.Graphics.DrawRectangle(pen, 0, 0, w - 1, h - 1);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath path = RoundPath(new Rectangle(0, 0, p.Width - 1, p.Height - 1), 10))
+                using (Pen pen = new Pen(Line)) e.Graphics.DrawPath(pen, path);
+            };
+            p.Resize += delegate
+            {
+                p.Region = new Region(RoundPath(new Rectangle(0, 0, p.Width, p.Height), 10));
+                p.Invalidate();
             };
             return p;
         }
@@ -1572,6 +1660,9 @@ namespace ClashKit
             b.ForeColor = fg;
             b.Cursor = Cursors.Hand;
             b.UseVisualStyleBackColor = false;
+            b.FlatAppearance.MouseOverBackColor = ControlPaint.Light(bg, 0.18f);
+            b.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(bg, 0.06f);
+            b.Region = new Region(RoundPath(new Rectangle(0, 0, w, h), Math.Min(9, h / 2)));
             if (onClick != null) b.Click += onClick;
             return b;
         }
@@ -1616,9 +1707,20 @@ namespace ClashKit
             bool proxy = SystemProxy.On;
 
             _dot.BackColor = running ? Accent : Color.FromArgb(170, 176, 186);
+            _pill.BackColor = running ? Color.FromArgb(234, 247, 240) : Color.FromArgb(243, 244, 246);
+            _lblStatus.ForeColor = running ? Color.FromArgb(24, 100, 55) : TextSub;
             _lblStatus.Text = running
                 ? (proxy ? "运行中 · 系统代理已开启" : "运行中 · 系统代理已关闭")
                 : "已停止";
+
+            // 胶囊按文字自适应宽度
+            int pillW = Math.Max(104, Math.Min(268, _lblStatus.PreferredWidth + 44));
+            if (_pill.Width != pillW)
+            {
+                _pill.Width = pillW;
+                _lblStatus.Width = pillW - 32;
+                _pill.Region = new Region(RoundPath(new Rectangle(0, 0, pillW, _pill.Height), _pill.Height / 2));
+            }
             _lblAddr.Text = running ? "127.0.0.1:" + _ctx.Core.ProxyPort : "";
 
             _btnPower.Text = running ? "停止代理" : "启动代理";
@@ -1646,7 +1748,7 @@ namespace ClashKit
                     _cmbGroup.Items.Clear();
                     RebuildNodeList();
                 }
-                _lblNodeHint.Text = "点「启动代理」后加载节点";
+                _lblNodeHint.Text = "当前：-";
             }
 
             bool autoOn = Settings.GetInt("CheckUpdateOnStart", 0) == 1;
@@ -1803,8 +1905,23 @@ namespace ClashKit
                 c.Dispose();
             }
 
-            const int rowH = 26;
+            const int rowH = 30;
             int y = 0;
+            int rowW = Math.Max(140, _nodeList.ClientSize.Width - 1);
+
+            // 空态占位，避免一大片空白
+            if (_nodes.Count == 0)
+            {
+                Label empty = new Label();
+                empty.Text = _ctx.Core.Running ? "这个分组暂无节点" : "点「启动代理」后显示节点";
+                empty.Font = new Font("Microsoft YaHei UI", 9.5f);
+                empty.ForeColor = Color.FromArgb(185, 192, 201);
+                empty.TextAlign = ContentAlignment.MiddleCenter;
+                empty.Size = new Size(rowW, 40);
+                empty.Location = new Point(0, Math.Max(8, _nodeList.ClientSize.Height / 2 - 20));
+                _nodeList.Controls.Add(empty);
+            }
+
             foreach (string node in _nodes)
             {
                 string n = node;
@@ -1813,20 +1930,25 @@ namespace ClashKit
 
                 Panel row = new Panel();
                 row.Location = new Point(0, y);
-                row.Size = new Size(Math.Max(140, _nodeList.ClientSize.Width - 1), rowH);
+                row.Size = new Size(rowW, rowH);
                 row.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
                 row.BackColor = isCurrent
-                    ? Color.FromArgb(231, 248, 237)
+                    ? Color.FromArgb(234, 247, 240)
                     : (isSelected ? Color.FromArgb(238, 244, 252) : Color.White);
                 row.Cursor = Cursors.Hand;
                 row.Tag = n;
+                row.Paint += delegate(object s2, PaintEventArgs e2)
+                {
+                    using (Pen pen = new Pen(Color.FromArgb(242, 244, 247)))
+                        e2.Graphics.DrawLine(pen, 12, rowH - 1, row.Width - 12, rowH - 1);
+                };
 
                 Label name = new Label();
                 name.Text = n;
-                name.Location = new Point(6, 3);
-                name.Size = new Size(166, 20);
+                name.Location = new Point(14, 6);
+                name.Size = new Size(rowW - 220, 20);
                 name.AutoEllipsis = true;
-                name.Font = new Font("Microsoft YaHei UI", 8.5f, isCurrent ? FontStyle.Bold : FontStyle.Regular);
+                name.Font = new Font("Microsoft YaHei UI", 9f, isCurrent ? FontStyle.Bold : FontStyle.Regular);
                 name.ForeColor = isCurrent ? Accent : TextMain;
                 name.Cursor = Cursors.Hand;
 
@@ -1835,27 +1957,31 @@ namespace ClashKit
                 Label delay = new Label();
                 delay.Text = !has ? "—" : (d == -2 ? "测速中" : (d > 0 ? d + " ms" : "超时"));
                 delay.ForeColor = !has ? TextSub : (d == -2 ? TextSub : DelayColor(d));
-                delay.Location = new Point(174, 3);
-                delay.Size = new Size(68, 20);
+                delay.Location = new Point(rowW - 168, 6);
+                delay.Size = new Size(66, 20);
                 delay.Font = new Font("Microsoft YaHei UI", 8.5f);
                 delay.TextAlign = ContentAlignment.MiddleRight;
 
                 Button act = new Button();
                 act.Text = isCurrent ? "使用中" : "启用";
-                act.Location = new Point(248, 1);
-                act.Size = new Size(86, 24);
+                act.Location = new Point(rowW - 96, 4);
+                act.Size = new Size(84, 22);
                 act.FlatStyle = FlatStyle.Flat;
                 act.FlatAppearance.BorderSize = isCurrent ? 0 : 1;
                 act.FlatAppearance.BorderColor = Line;
-                act.BackColor = isCurrent ? Color.FromArgb(231, 248, 237) : Color.FromArgb(244, 246, 249);
+                act.BackColor = isCurrent ? Color.FromArgb(234, 247, 240) : Color.FromArgb(245, 247, 250);
                 act.ForeColor = isCurrent ? Accent : TextMain;
                 act.Cursor = Cursors.Hand;
                 act.Enabled = !isCurrent;
+                act.Font = new Font("Microsoft YaHei UI", 8.5f);
+                act.Region = new Region(RoundPath(new Rectangle(0, 0, 84, 22), 6));
+                act.UseVisualStyleBackColor = false;
                 act.Click += delegate { SelectNode(n); };
 
                 EventHandler pick = delegate { _selectedNode = n; RebuildNodeList(); };
                 row.Click += pick;
                 name.Click += pick;
+                delay.Click += pick;
 
                 row.Controls.Add(name);
                 row.Controls.Add(delay);
