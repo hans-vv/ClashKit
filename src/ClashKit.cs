@@ -1523,7 +1523,9 @@ namespace ClashKit
             {
                 if (e.CloseReason == CloseReason.UserClosing && !_ctx.IsExiting)
                 {
-                    _ctx.ExitApp();
+                    // 关闭窗口时先问一句：放后台还是退出
+                    e.Cancel = true;
+                    _ctx.HandleCloseRequest();
                 }
             };
 
@@ -2296,6 +2298,100 @@ namespace ClashKit
         }
     }
 
+    // ================================================================== 关闭确认
+
+    internal enum CloseChoice { Tray, Exit }
+
+    internal class CloseConfirmForm : Form
+    {
+        private static readonly Color Accent = Color.FromArgb(46, 160, 67);
+        private static readonly Color TextMain = Color.FromArgb(33, 37, 41);
+        private static readonly Color TextSub = Color.FromArgb(110, 118, 129);
+        private static readonly Color Line = Color.FromArgb(226, 230, 235);
+
+        public bool Remember { get; private set; }
+        public CloseChoice Chosen { get; private set; }
+
+        private readonly CheckBox _chkRemember;
+
+        public CloseConfirmForm()
+        {
+            Chosen = CloseChoice.Tray;
+            Text = "关闭 ClashKit";
+            ClientSize = new Size(430, 208);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            BackColor = Color.White;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            try { Icon = KitContext.MakeIcon(); } catch { }
+
+            Label title = new Label();
+            title.Text = "要关闭窗口，还是让它留在后台？";
+            title.Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold);
+            title.Location = new Point(22, 18);
+            title.Size = new Size(390, 28);
+            Controls.Add(title);
+
+            Label msg = new Label();
+            msg.Text = "「最小化到托盘」继续运行，代理保持开启；\r\n「退出程序」会立刻关闭系统代理并结束进程。";
+            msg.ForeColor = TextSub;
+            msg.Location = new Point(24, 54);
+            msg.Size = new Size(386, 44);
+            Controls.Add(msg);
+
+            _chkRemember = new CheckBox();
+            _chkRemember.Text = "记住我的选择，下次不再询问";
+            _chkRemember.Location = new Point(24, 106);
+            _chkRemember.Size = new Size(300, 22);
+            _chkRemember.ForeColor = TextSub;
+            _chkRemember.FlatStyle = FlatStyle.System;
+            Controls.Add(_chkRemember);
+
+            Button btnTray = MakeFlat("最小化到托盘", 24, 146, 150, 38, Accent, Color.White, true);
+            btnTray.Click += delegate { Finish(CloseChoice.Tray); };
+            Controls.Add(btnTray);
+
+            Button btnExit = MakeFlat("退出程序", 186, 146, 110, 38, Color.FromArgb(203, 68, 74), Color.White, true);
+            btnExit.Click += delegate { Finish(CloseChoice.Exit); };
+            Controls.Add(btnExit);
+
+            Button btnCancel = MakeFlat("取消", 308, 146, 96, 38, Color.FromArgb(244, 246, 249), TextMain, false);
+            btnCancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            Controls.Add(btnCancel);
+
+            AcceptButton = btnTray;
+            CancelButton = btnCancel;
+        }
+
+        private static Button MakeFlat(string text, int x, int y, int w, int h, Color bg, Color fg, bool solid)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.Location = new Point(x, y);
+            b.Size = new Size(w, h);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = solid ? 0 : 1;
+            b.FlatAppearance.BorderColor = Line;
+            b.BackColor = bg;
+            b.ForeColor = fg;
+            if (solid) b.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            b.Cursor = Cursors.Hand;
+            b.UseVisualStyleBackColor = false;
+            return b;
+        }
+
+        private void Finish(CloseChoice choice)
+        {
+            Chosen = choice;
+            Remember = _chkRemember.Checked;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+    }
+
     // ================================================================== 上下文
 
     internal class KitContext : ApplicationContext
@@ -2513,9 +2609,27 @@ namespace ClashKit
             _form.RefreshNow();
         }
 
-        public void HideToTray()
+        // 关闭窗口：按设置放后台 / 退出，或弹框询问
+        public void HandleCloseRequest()
         {
-            _form.Hide();
+            string action = Settings.Get("CloseAction", "ask");
+            if (string.Equals(action, "tray", StringComparison.OrdinalIgnoreCase)) { HideToTray(); return; }
+            if (string.Equals(action, "exit", StringComparison.OrdinalIgnoreCase)) { ExitApp(); return; }
+
+            using (CloseConfirmForm dlg = new CloseConfirmForm())
+            {
+                if (dlg.ShowDialog(_form) != DialogResult.OK) return;
+
+                bool toTray = dlg.Chosen == CloseChoice.Tray;
+                if (dlg.Remember) Settings.Set("CloseAction", toTray ? "tray" : "exit");
+
+                if (toTray) HideToTray();
+                else ExitApp();
+            }
+        }
+
+        public void HideToTray()
+        {            _form.Hide();
             _tray.ShowBalloonTip(1500, "ClashKit", "已最小化到托盘，代理继续运行。", ToolTipIcon.Info);
         }
 
@@ -2927,6 +3041,45 @@ namespace ClashKit
                 // 截图模式：起内核、渲染界面、存图、退出（不碰系统代理）
                 if (args.Length >= 2 && args[0] == "--screenshot")
                 {
+                    // 只渲染「关闭确认框」：--screenshot <png> close
+                    if (args.Length >= 3 && args[2] == "close")
+                    {
+                        string shotPath = args[1];
+                        CloseConfirmForm dlg = new CloseConfirmForm();
+                        dlg.Shown += delegate
+                        {
+                            DateTime t0 = DateTime.Now;
+                            System.Windows.Forms.Timer tm = new System.Windows.Forms.Timer();
+                            tm.Interval = 700;
+                            tm.Tick += delegate
+                            {
+                                if ((DateTime.Now - t0).TotalMilliseconds < 1100) return;
+                                tm.Stop();
+                                try
+                                {
+                                    dlg.TopMost = true;
+                                    dlg.Activate();
+                                    Application.DoEvents();
+                                    Thread.Sleep(300);
+                                    Rectangle r = dlg.Bounds;
+                                    Bitmap b = new Bitmap(r.Width, r.Height);
+                                    using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
+                                    b.Save(shotPath, System.Drawing.Imaging.ImageFormat.Png);
+                                    Log.Write("截图已保存 " + shotPath);
+                                }
+                                catch (Exception ex)
+                                {
+                                    try { File.WriteAllText(shotPath + ".err.txt", ex.ToString()); } catch { }
+                                }
+                                dlg.Close();
+                            };
+                            tm.Start();
+                        };
+                        Application.Run(dlg);
+                        Environment.Exit(0);
+                        return;
+                    }
+
                     string outPath = args[1];
                     bool withDelayTest = args.Length >= 3 && args[2] == "test";
                     bool stoppedOnly = args.Length >= 3 && args[2] == "stopped";

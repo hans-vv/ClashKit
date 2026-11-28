@@ -238,10 +238,9 @@ secret: ""
 自动更新默认关闭；开启后只在**启动 5 秒后**检查一次，判断依据是文件 mtime 与 `UpdateHours`。
 
 ### 4.6 退出清理（四层保险）
-
 | 层 | 触发 | 动作 |
 |---|---|---|
-| 1 | 关闭窗口 / 托盘「退出」 | `Cleanup()`：停内核 → 关代理 → 刷 WinINET |
+| 1 | 关闭窗口（弹框选「退出程序」）/ 托盘「退出」 | `Cleanup()`：停内核 → 关代理 → 刷 WinINET |
 | 2 | 注销 / 关机 | `SystemEvents.SessionEnding` |
 | 3 | 内核崩溃 | 内核进程 `Exited` 事件（非主动停止时）→ 关代理 |
 | 4 | 主程序被强杀 | 看门狗 `WaitForExit` 返回 → 关代理 + 杀掉 `core.pid` 记录的内核 |
@@ -370,6 +369,7 @@ Profile=sub-20261128-225907.yml             ; 当前订阅文件名
 UpdateHours=24                              ; 检查间隔（小时）
 CheckUpdateOnStart=0                        ; 启动时是否检查
 StartProxyOnLaunch=0                        ; 启动时是否直接开代理
+CloseAction=ask                             ; 关闭窗口行为：ask / tray / exit
 ```
 
 ### 9.2 环境变量（测试/便携用）
