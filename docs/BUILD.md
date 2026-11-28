@@ -86,18 +86,31 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 ### 一键发布
 
 ```powershell
-# 升版本 + 打包 + 提交 + 打 tag + 推送
-.\scripts\release.ps1 -Version 1.1.0
+# 升版本 + 打包 + 提交 + 打 tag + 推送 + 发布 Release（建 release + 上传两个资产）
+.\scripts\release.ps1 -Version 1.2.0 -Publish
 
-# 用当前版本重新打包并发布（不升版本）
-.\scripts\release.ps1
+# 只发 Release（用当前版本，Release 已存在则只补传缺失资产）
+.\scripts\release.ps1 -Publish
 
-# 只本地提交和打 tag，不推送
-.\scripts\release.ps1 -Version 1.1.0 -NoPush
+# 只本地提交和打 tag，不推送、不发版
+.\scripts\release.ps1 -Version 1.2.0 -NoPush
 
 # 已经手动打过包，跳过打包
 .\scripts\release.ps1 -NoBuild
 ```
+
+`-Publish` 做的事：
+
+1. 从 Windows 凭据管理器取 GitHub token（`git credential fill`）——**token 不写文件、不进 remote**
+2. 用 `docs/CHANGELOG.md` 里该版本的段落作为 Release 说明
+3. Release 不存在就创建，已存在就复用
+4. 逐个上传 `dist\` 里的安装包与便携版；**已存在的资产会跳过**（删掉后重跑即可补传）
+5. 打印 Release 页面与资产下载地址
+
+网络：默认直连，失败且本机 `7890` 在监听时自动改走 `http://127.0.0.1:7890`
+（即 ClashKit / Mihomo）。也可以显式指定：`-Proxy http://127.0.0.1:7890`。
+
+推送同样的逻辑：直连失败会尝试代理重试。
 
 `-Version` 会同时更新 `VERSION` 并在 `docs\CHANGELOG.md` 顶部插入该版本的骨架（记得补内容）。
 
