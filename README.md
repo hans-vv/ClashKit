@@ -45,7 +45,7 @@
 ```
 ClashKit/
 ├── src/
-│   ├── ClashKit.cs          主程序（单文件，约 2900 行）
+│   ├── ClashKit.cs          主程序（单文件，约 3160 行）
 │   └── app.ico              应用图标（多尺寸）
 ├── installer/
 │   ├── Setup.cs             单文件安装器（内嵌 payload）
@@ -55,12 +55,17 @@ ClashKit/
 │   ├── build.ps1            编译主程序
 │   ├── build-installer.ps1  打包安装包
 │   ├── fetch-core.ps1       下载 Mihomo 内核与地理数据
-│   └── uninstall-clashkit.ps1  命令行卸载（备用）
+│   ├── release.ps1          发版（-Bump / -Publish / -DryRun）
+│   ├── install-hooks.ps1    安装 pre-commit 钩子
+│   ├── uninstall-clashkit.ps1  命令行卸载（备用）
+│   └── hooks/pre-commit     版本变化时自动打包
 ├── docs/
 │   ├── DESIGN.md            设计说明（架构、流程、决策、实测数据）
 │   ├── BUILD.md             构建与测试
 │   ├── CHANGELOG.md         变更记录
 │   └── images/              截图
+├── AGENTS.md                接手入口：源码地图、不变量、踩过的坑
+├── VERSION                  版本号唯一来源
 └── README.md
 ```
 
@@ -80,11 +85,19 @@ ClashKit/
 只需要 **.NET Framework 4.x 自带的 csc.exe**，不需要安装 Visual Studio / .NET SDK。
 详见 [docs/BUILD.md](docs/BUILD.md)。
 
-## 设计文档
+## 文档与接手
 
-架构、关键流程、设计取舍与实测数据见 **[docs/DESIGN.md](docs/DESIGN.md)**。
+**要接手改代码，先读 [AGENTS.md](AGENTS.md)**：里面有 30 秒上手命令、源码地图（每个类在哪、负责什么）、
+六条必须守住的不变量、以及踩过的坑。
 
-几个值得一读的结论：
+| 文档 | 什么时候看 |
+|---|---|
+| [AGENTS.md](AGENTS.md) | 第一次接手、准备改代码 |
+| [docs/DESIGN.md](docs/DESIGN.md) | 想弄清「为什么这么设计」、看实测数据 |
+| [docs/BUILD.md](docs/BUILD.md) | 编译、打包、发版、环境问题 |
+| [docs/CHANGELOG.md](docs/CHANGELOG.md) | 每个版本改了什么 |
+
+设计文档里有几个值得一读的结论：
 
 - 为什么「先清标志位再关总开关」会失败，正确顺序是什么（实测 4 种顺序）
 - 为什么换成 Mihomo 内核（旧内核解析不了新订阅格式）

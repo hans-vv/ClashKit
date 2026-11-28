@@ -385,3 +385,40 @@ CloseAction=ask                             ; 关闭窗口行为：ask / tray / 
 正式实例用互斥名 `ClashKit.SingleInstance`；
 `--selftest` / `--screenshot` / `--import` 等批处理模式用 `ClashKit.SingleInstance.Batch`，
 避免自动化测试与用户正在使用的实例互相阻塞（这个坑在开发中真实踩过）。
+
+---
+
+## 10. 代码地图
+
+源码是单文件 `src/ClashKit.cs`（约 3160 行），按「基础设施 → 业务 → 界面 → 入口」顺序排列。
+定位方式建议用类名 grep（行号会随重构漂移）：
+
+| 顺序 | 类型 | 职责 | 依赖方向 |
+|---|---|---|---|
+| 1 | `Paths` / `Settings` | 路径与配置 | 无 |
+| 2 | `Log` / `CoreLogBuffer` | 日志 | Paths |
+| 3 | `SystemProxy` | 代理两处状态读写 + 通知 | 无（最关键） |
+| 4 | `ProfileStore` / `SubscriptionImporter` | 订阅文件与下载 | Settings、Log |
+| 5 | `ConfigBuilder` | 生成 runtime.yaml | ProfileStore |
+| 6 | `ClashApi` / `SelectionSync` | 内核 API | 无 |
+| 7 | `CoreRunner` / `Watchdog` | 内核对生命周期 | 上述全部 |
+| 8 | `MainForm` / `ImportForm` / `CloseConfirmForm` | 界面 | KitContext |
+| 9 | `KitContext` | 托盘与生命周期编排 | CoreRunner、SystemProxy、界面 |
+| 10 | `SelfTest` / `Program` | 自检与入口 | 全部 |
+
+分层原则：**下层不反向依赖界面**。`CoreRunner` 通过回调（`UnexpectedExit`）通知界面，
+而不是直接引用 `MainForm`；`KitContext` 负责把界面操作翻译成下层调用。
+
+更细的「改哪里、别踩什么坑」见仓库根目录的 [AGENTS.md](../AGENTS.md)。
+
+---
+
+## 11. 当前状态
+
+| 项 | 状态 |
+|---|---|
+| 已发布版本 | v1.1.0 |
+| 已知不一致 | v1.1.0 安装包内含旧卸载器（会按文件名误删同名快捷方式），源码 v1.1.1 起修复 |
+| 未实现 | TUN/服务模式、订阅定时更新、高 DPI、多订阅并行、规则命中可视化 |
+
+发布流程见 [BUILD.md](BUILD.md) 的「版本与发布」。
