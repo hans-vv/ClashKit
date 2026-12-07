@@ -490,7 +490,7 @@ namespace ClashKit
                 string tail = triedProxy
                     ? "直连和走代理都试过了：到服务商网站登录一下，或让对方授权你的 IP。\r\n" +
                       "也可以用浏览器打开订阅链接下载文件，再点「从文件导入」。"
-                    : "先点「启动代理」，让请求从节点出去，再点一次「导入并启用」。";
+                    : "先点「启动代理」再导入；如果还没法启动（比如全新订阅），\r\n用上面的「用浏览器打开」下载后点「导入最新下载」。";
                 return head + "\r\n" + tail;
             }
 
@@ -501,7 +501,7 @@ namespace ClashKit
                 string tail = triedProxy
                     ? "直连和走代理都试过了：可能是链接已失效，或需要在服务商网站登录。\r\n" +
                       "备选方案：浏览器打开链接下载配置，再点「从文件导入」。"
-                    : "这类链接常常只允许从节点访问，先点「启动代理」再导入试试。";
+                    : "先点「启动代理」再导入；不行就用上面的「用浏览器打开」下载后点「导入最新下载」。";
                 return head + "\r\n" + tail;
             }
 
@@ -2456,6 +2456,12 @@ namespace ClashKit
             Button btnFile = Flat("从文件导入…", 20, 136, 150, 28, TextMain, delegate { PickFile(); });
             Controls.Add(btnFile);
 
+            Button btnBrowser = Flat("用浏览器打开", 178, 136, 150, 28, TextMain, delegate { OpenInBrowser(); });
+            Controls.Add(btnBrowser);
+
+            Button btnLatest = Flat("导入最新下载", 336, 136, 204, 28, TextMain, delegate { ImportLatestDownload(); });
+            Controls.Add(btnLatest);
+
             Controls.Add(Lbl("已导入的订阅（双击使用）", 20, 176, 520, 22, TextSub));
 
             _lst = new ListBox();
@@ -2506,6 +2512,90 @@ namespace ClashKit
             b.Cursor = Cursors.Hand;
             b.Click += onClick;
             return b;
+        }
+
+        internal void SetStatusForShot(string text, bool ok) { ShowStatus(text, ok); }
+
+        private void ShowStatus(string text, bool ok)
+        {
+            _lblStatus.ForeColor = ok ? Accent : Danger;
+            _lblStatus.Text = text;
+        }
+
+        // 用系统默认浏览器打开订阅链接（浏览器里有登录态，服务端会放行）
+        private void OpenInBrowser()
+        {
+            string url = _txtUrl.Text == null ? "" : _txtUrl.Text.Trim();
+            if (url.Length == 0) { ShowStatus("先在上面粘贴订阅地址，再点「用浏览器打开」。", false); return; }
+            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                ShowStatus("地址要以 http:// 或 https:// 开头。", false);
+                return;
+            }
+            try
+            {
+                Process.Start(url);
+                ShowStatus("已用浏览器打开。登录后浏览器会下载配置文件，\r\n下载完点「导入最新下载」，或从下载目录手动选文件。", true);
+            }
+            catch (Exception ex)
+            {
+                ShowStatus("打不开浏览器：" + ex.Message, false);
+            }
+        }
+
+        // 从「下载」/「桌面」里找最新的一份 .yml，直接导入
+        private void ImportLatestDownload()
+        {
+            try
+            {
+                List<string> dirs = new List<string>();
+                string dl = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                if (Directory.Exists(dl)) dirs.Add(dl);
+                string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                if (Directory.Exists(desk)) dirs.Add(desk);
+
+                string best = null;
+                DateTime bestTime = DateTime.MinValue;
+                foreach (string d in dirs)
+                {
+                    try
+                    {
+                        foreach (string f in Directory.GetFiles(d))
+                        {
+                            string ext = Path.GetExtension(f).ToLowerInvariant();
+                            if (ext != ".yml" && ext != ".yaml" && ext != ".txt") continue;
+                            DateTime t = File.GetLastWriteTime(f);
+                            if (t > bestTime) { bestTime = t; best = f; }
+                        }
+                    }
+                    catch { }
+                }
+
+                if (best == null)
+                {
+                    ShowStatus("下载和桌面目录里没找到 .yml / .yaml 配置文件。\r\n先点「用浏览器打开」，等浏览器下载完再试。", false);
+                    return;
+                }
+
+                string message;
+                string note = _txtName.Text == null ? "" : _txtName.Text.Trim();
+                string saved = SubscriptionImporter.ImportFile(best, note, out message);
+                if (saved != null)
+                {
+                    ShowStatus(message + "\r\n（文件：" + Path.GetFileName(best) + "）", true);
+                    RefreshList();
+                    if (_ctx != null) _ctx.ReloadProfile();
+                }
+                else
+                {
+                    ShowStatus(message, false);
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowStatus("读取下载目录失败：" + ex.Message, false);
+            }
         }
 
         private void RefreshList()
@@ -3391,6 +3481,49 @@ namespace ClashKit
                     {
                         string shotPath = args[1];
                         CloseConfirmForm dlg = new CloseConfirmForm();
+                        dlg.Shown += delegate
+                        {
+                            DateTime t0 = DateTime.Now;
+                            System.Windows.Forms.Timer tm = new System.Windows.Forms.Timer();
+                            tm.Interval = 700;
+                            tm.Tick += delegate
+                            {
+                                if ((DateTime.Now - t0).TotalMilliseconds < 1100) return;
+                                tm.Stop();
+                                try
+                                {
+                                    dlg.TopMost = true;
+                                    dlg.Activate();
+                                    Application.DoEvents();
+                                    Thread.Sleep(300);
+                                    Rectangle r = dlg.Bounds;
+                                    Bitmap b = new Bitmap(r.Width, r.Height);
+                                    using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
+                                    b.Save(shotPath, System.Drawing.Imaging.ImageFormat.Png);
+                                    Log.Write("截图已保存 " + shotPath);
+                                }
+                                catch (Exception ex)
+                                {
+                                    try { File.WriteAllText(shotPath + ".err.txt", ex.ToString()); } catch { }
+                                }
+                                dlg.Close();
+                            };
+                            tm.Start();
+                        };
+                        Application.Run(dlg);
+                        Environment.Exit(0);
+                        return;
+                    }
+
+                    // 只渲染「导入订阅」对话框：--screenshot <png> import
+                    if (args.Length >= 3 && args[2] == "import")
+                    {
+                        string shotPath = args[1];
+                        ImportForm dlg = new ImportForm(null);
+                        dlg.SetStatusForShot(
+                            "服务商拒绝了这次请求（HTTP 403），通常是没登录或本机 IP 不在白名单。\r\n" +
+                            "先点「启动代理」再导入；如果还没法启动（比如全新订阅），\r\n" +
+                            "用上面的「用浏览器打开」下载后点「导入最新下载」。", false);
                         dlg.Shown += delegate
                         {
                             DateTime t0 = DateTime.Now;
