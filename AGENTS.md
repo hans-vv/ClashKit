@@ -1,4 +1,4 @@
-# AGENTS.md — 接手这个项目先读这里
+﻿# AGENTS.md — 接手这个项目先读这里
 
 > 面向接手的人或 AI。30 秒了解结构，5 分钟能改能测能发版。
 > 细节设计见 [docs/DESIGN.md](docs/DESIGN.md)，构建细节见 [docs/BUILD.md](docs/BUILD.md)。
@@ -54,24 +54,25 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 
 | 行 | 类型 | 职责 |
 |---|---|---|
-| ~28 | `Paths` | 路径解析（支持 `CLASHKIT_HOME` / `CLASHKIT_CLASH_HOME` 覆盖） |
-| ~58 | `Log` | 文件日志 + 内存环形缓冲（界面读缓冲） |
-| ~87 | `CoreLogBuffer` | 内核输出缓冲 |
-| ~113 | `Settings` | `settings.ini` 读写（可 Reload/Persist） |
-| ~174 | **`SystemProxy`** | **代理两处状态读写 + WinINET 通知（最关键的 60 行）** |
-| ~297 | `ProfileStore` | 订阅文件管理（`profiles\`、active、删除） |
-| ~348 | `SubscriptionImporter` | URL/文件导入、更新、`.url`/`.name` 旁注 |
-| ~526 | `ConfigBuilder` | 生成 `runtime.yaml`（覆盖项 + Mihomo→旧内核兼容降级） |
-| ~691 | `ClashApi` | 内核 REST API（`Proxy=null` 防自环） |
-| ~878 | `SelectionSync` | 把 `list.yml` 里的分组选择同步给内核 |
-| ~922 | `CoreRunner` | 内核对生命周期：探端口 → 启动 → 等端口 → 等 API → 异常退出回调 |
-| ~1260 | `Watchdog` | `--watch <pid>`：`WaitForExit` 等父进程死，清代理 + 收尸 |
-| ~1298 | `MainForm` | 主界面（状态/节点/流量/日志/关闭确认触发） |
-| ~2044 | `ImportForm` | 订阅导入对话框 |
-| ~2305 | `CloseConfirmForm` | 关闭确认框 |
-| ~2397 | `KitContext` | 托盘 + 生命周期（`StartProxy` / `StopProxy` / `Cleanup` / `HandleCloseRequest` / `ReloadProfile`） |
-| ~2816 | `SelfTest` | 16 项自检 |
-| ~2900 | `Program` | 入口与命令行分发 |
+| 29 | `Paths` | 路径解析（支持 `CLASHKIT_HOME` / `CLASHKIT_CLASH_HOME` 覆盖） |
+| 59 | `Log` | 文件日志 + 内存环形缓冲（界面读缓冲） |
+| 88 | `CoreLogBuffer` | 内核输出缓冲 |
+| 114 | `Settings` | `settings.ini` 读写（可 Reload/Persist） |
+| 175 | **`SystemProxy`** | **代理两处状态读写 + WinINET 通知（最关键的 60 行）** |
+| 298 | `ProfileStore` | 订阅文件管理（`profiles\`、active、删除） |
+| 349 | `SubscriptionImporter` | URL/文件导入、更新、`.url`/`.name` 旁注、代理回退与 `/x/`⇄`/s/` 端点切换 |
+| 745 | `ConfigBuilder` | 生成 `runtime.yaml`（覆盖项 + Mihomo→旧内核兼容降级） |
+| 910 | `ClashApi` | 内核 REST API（`Proxy=null` 防自环） |
+| 1097 | `SelectionSync` | 把 `list.yml` 里的分组选择同步给内核 |
+| 1141 | `CoreRunner` | 内核对生命周期：探端口 → 启动 → 等端口 → 等 API → 异常退出回调 |
+| 1479 | `Watchdog` | `--watch <pid>`：`WaitForExit` 等父进程死，清代理 + 收尸 |
+| 1517 | `MainForm` | 主界面：状态胶囊、控制卡、节点列表（单击高亮 / 双击启用）、流量、可折叠日志 |
+| 2419 | `ImportForm` | 导入订阅对话框（URL / 文件 / 浏览器打开 / 导入最新下载） |
+| 2894 | `CloseChoice` | 关闭确认的枚举（Tray / Exit） |
+| 2896 | `CloseConfirmForm` | 关闭确认框 |
+| 2988 | `KitContext` | 托盘 + 生命周期（`StartProxy` / `StopProxy` / `Cleanup` / `HandleCloseRequest` / `ReloadProfile`） |
+| 3408 | `SelfTest` | 16 项自检 |
+| 3492 | `Program` | 入口与命令行分发 |
 
 其它文件：
 
@@ -97,6 +98,15 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 5. **订阅导入失败不得破坏现有文件**；写盘前先校验（必须含 `proxies:` 或 `proxy-providers:`）。
 6. **安装包/仓库不得包含用户订阅地址**。曾逐字节扫描核对过 `ghp_` / `ththsub` / token。
 
+## 界面交互约定
+
+| 规则 | 原因 |
+|---|---|
+| 节点列表**单击只改高亮**（`SetSelectedNode`），**双击才启用**（`SelectNode`） | 单击若 `RebuildNodeList()` 重建，第二次点击落在新控件上，`DoubleClick` 永不触发 |
+| 只有「数据变了」才重建列表：加载分组、测速完成、切换成功后 | 重建 = 销毁并新建所有行，会打断任何连续鼠标手势 |
+| 下拉框/标签不要靠得太近 | 曾因「模式」标签宽 60px、下拉框从 70px 起，重叠 8px 把「规则」首字切掉 |
+| 危险操作按钮用红色描边，主操作才用绿色实心 | 导入窗口四个按钮曾全是同款灰底，分不清主次 |
+| 截图被别的窗口挡住时，用 `CLASHKIT_SHOT_MODE=bitmap` | 抓屏会拍到前台窗口；离屏渲染不受遮挡（但会丢 ComboBox 文字） |
 ## 踩过的坑（别重复）
 
 | 坑 | 说明 |
@@ -104,6 +114,8 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 | PowerShell 5.1 编码 | 无 BOM 的 `.ps1` 会被当 GBK 读，中文注释导致解析失败。仓库里的 `.ps1` 都存 **UTF-8 with BOM** |
 | 中文引号 | 在 `pwsh` 命令里写 `“ ”` 会打断解析（PowerShell 视作字符串定界符），用 `「」` |
 | 批处理互斥 | `--selftest` / `--screenshot` / `--import` 必须用独立互斥名，否则会被用户正在运行的实例挡住（真实踩过，卡住 4 分钟） |
+| 单击重建导致双击失效 | 行控件被销毁重建后，第二次点击落在新控件上，`DoubleClick` 不触发。修法是单击只改样式 |
+| 截图模式关掉系统代理 | `Cleanup()` 曾无条件 `SystemProxy.Disable()`；截图/批处理模式（`_skipSystemProxy`）必须跳过 |
 | 覆盖运行中的 exe | `ClashKit.exe` 运行中无法覆盖，先结束进程；安装器解压前会主动 kill |
 | 卸载器误删快捷方式 | 曾按 `ClashKit*.lnk` 通配删除，测试临时安装时把正式快捷方式删了。现按 `.lnk` 的 `TargetPath` 判断归属 |
 | `vendor\` 被忽略 | 打包需要 `vendor\mihomo.exe` 等；没有时脚本会调 `fetch-core.ps1` 重下 82MB。离线可先跑一次或用本机安装拷 |
@@ -111,15 +123,21 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 
 ## 当前状态与待办
 
-**已发布**：v1.1.0（`README` 里有下载链接）
+**已发布**：v1.2.7（`README` 顶部有下载入口；安装包在 Releases，不进源码树）
 
-**已知不一致**：GitHub 上 v1.1.0 安装包内含**旧卸载器**（会误删同名快捷方式），源码已修（`deba820`），等 1.1.1 发布后消除。
+**当前行为要点**：
+
+- 启动默认「已停止」：不启内核、不开系统代理、不检查订阅
+- 关闭窗口弹确认框（后台运行 / 退出程序），可记住选择（`CloseAction`）
+- 订阅下载：直连 → 本地代理 → `/x/`⇄`/s/` 端点切换；都失败时提示改用浏览器下载后「导入最新下载」
+- 日志面板默认折叠（`LogExpanded`），折叠时窗口 700 → 580
+- 节点列表单击高亮、双击启用
 
 **未实现**：
 
 - TUN / 服务模式（目前只有系统代理，UDP 与非 HTTP 协议走不到）
 - 订阅定时更新（目前只在启动时检查一次，默认关闭）
-- 高 DPI 适配（界面固定 780×700）
+- 高 DPI 适配（窗口固定 780×580 折叠 / 780×700 展开，未按 DPI 缩放）
 - 多订阅同时启用（文件支持多份，但同时只有一份 active）
 - 节点搜索 / 规则命中可视化
 
@@ -128,7 +146,7 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 1. `.\scripts\build.ps1`
 2. 把 `build\ClashKit.exe` 覆盖到 `%LOCALAPPDATA%\ClashKit\`（先结束进程）
 3. `--selftest`，期望 **16 passed, 0 failed**
-4. 涉及界面：`ClashKit.exe --screenshot out.png`（运行态）或 `--screenshot out.png stopped`（停止态）或 `--screenshot out.png close`（关闭确认框）
+4. 涉及界面：`ClashKit.exe --screenshot out.png`（运行态）/ `stopped`（停止态）/ `close`（关闭确认框）/ `import`（导入对话框）；被遮挡时先设 `$env:CLASHKIT_SHOT_MODE='bitmap'`
 5. 涉及安装器：`build-installer.ps1` 后静默装到临时目录验证，再 `/silent` 卸载
 
 ## 文档索引
