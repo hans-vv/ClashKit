@@ -1549,6 +1549,7 @@ namespace ClashKit
         private readonly Button _btnClear;
         private bool _logOpen;
 
+        private readonly ToolTip _tip = new ToolTip();
         private readonly System.Windows.Forms.Timer _timer;
         private readonly System.Windows.Forms.Timer _slowTimer;
 
@@ -2111,7 +2112,7 @@ namespace ClashKit
                 _nodes.AddRange(nodes);
                 _delays.Clear();
                 _selectedNode = _currentNode;
-                _lblNodeHint.Text = "当前：" + (_currentNode ?? "-");
+                _lblNodeHint.Text = "当前：" + (_currentNode ?? "-") + "　·　双击节点可直接启用";
                 RebuildNodeList();
             }
             catch { }
@@ -2202,10 +2203,17 @@ namespace ClashKit
                 act.UseVisualStyleBackColor = false;
                 act.Click += delegate { SelectNode(n); };
 
-                EventHandler pick = delegate { _selectedNode = n; RebuildNodeList(); };
+                EventHandler pick = delegate { SetSelectedNode(n); };
                 row.Click += pick;
                 name.Click += pick;
                 delay.Click += pick;
+
+                // 双击直接启用这个节点（重建列表后再也收不到双击，所以单击不能重建）
+                EventHandler dbl = delegate { SelectNode(n); };
+                row.DoubleClick += dbl;
+                name.DoubleClick += dbl;
+                delay.DoubleClick += dbl;
+                _tip.SetToolTip(row, "双击启用这个节点");
 
                 row.Controls.Add(name);
                 row.Controls.Add(delay);
@@ -2217,6 +2225,23 @@ namespace ClashKit
             _nodeList.ResumeLayout();
         }
 
+        // 单击只更新选中高亮，不重建列表（重建会让第二次点击落空，双击就失效）
+        private void SetSelectedNode(string node)
+        {
+            _selectedNode = node;
+            foreach (Control c in _nodeList.Controls)
+            {
+                Panel row = c as Panel;
+                if (row == null) continue;
+                string tag = row.Tag as string;
+                if (tag == null) continue;
+                bool isCurrent = string.Equals(tag, _currentNode, StringComparison.Ordinal);
+                bool isSel = string.Equals(tag, _selectedNode, StringComparison.Ordinal) && !isCurrent;
+                row.BackColor = isCurrent
+                    ? Color.FromArgb(234, 247, 240)
+                    : (isSel ? Color.FromArgb(238, 244, 252) : Color.White);
+            }
+        }
         private static Color DelayColor(int d)
         {
             if (d <= 0) return Danger;
