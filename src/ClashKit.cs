@@ -348,36 +348,180 @@ namespace ClashKit
 
     internal static class SubscriptionImporter
     {
-        private static string Download(string url, out string message)
+        private static string Download(string url, out string message, out string effectiveUrl)
         {
             message = "";
+            effectiveUrl = url;
+
+            // 候选地址：原地址 + 备用端点（/x/ <-> /s/，不少面板两种都提供，行为还不一样）
+            List<string> candidates = new List<string>();
+            candidates.Add(url);
+            string alt = AlternateUrl(url);
+            if (alt != null) candidates.Add(alt);
+
+            int port = Settings.GetInt("ProxyPort", 7890);
+            bool portOk = PortAlive(port);
+            int lastStatus = 0;
+            string lastDetail = "";
+
+            foreach (string cand in candidates)
+            {
+                int status;
+                string detail;
+
+                // 1) 直连
+                string text = DownloadOnce(cand, null, out status, out detail);
+                if (text != null)
+                {
+                    effectiveUrl = cand;
+                    if (cand != url) Log.Write("原地址失败，备用端点直连成功：" + cand);
+                    return text;
+                }
+                lastStatus = status;
+                lastDetail = detail;
+
+                // 2) 直连被拒（IP 鉴权等）→ 内核在跑就改走本地代理
+                if (!portOk) continue;
+                if (!(status == 0 || status == 401 || status == 403 || status == 422)) continue;
+
+                Log.Write("直连被拒（HTTP " + status + "），改走本地代理 127.0.0.1:" + port + " 重试：" + cand);
+                text = DownloadOnce(cand, new WebProxy("127.0.0.1", port), out status, out detail);
+                if (text != null)
+                {
+                    effectiveUrl = cand;
+                    Log.Write("走本地代理下载成功：" + cand);
+                    return text;
+                }
+                lastStatus = status;
+                lastDetail = detail;
+                Log.Write("走本地代理仍失败（HTTP " + status + "）：" + cand);
+            }
+
+            message = DescribeFailure(lastStatus, lastDetail);
+            Log.Write("订阅下载失败 " + url + " -> " + message.Replace("\r\n", " "));
+            return null;
+        }
+
+        // /x/<token> 与 /s/<token> 互换；不认识的路径返回 null
+        private static string AlternateUrl(string url)
+        {
+            try
+            {
+                Uri u = new Uri(url);
+                string path = u.AbsolutePath;
+                string alt = null;
+                if (path.StartsWith("/x/", StringComparison.OrdinalIgnoreCase)) alt = "/s/" + path.Substring(3);
+                else if (path.StartsWith("/s/", StringComparison.OrdinalIgnoreCase)) alt = "/x/" + path.Substring(3);
+                if (alt == null) return null;
+
+                UriBuilder b = new UriBuilder(u);
+                b.Path = alt;
+                string result = b.Uri.ToString();
+                return result == url ? null : result;
+            }
+            catch { return null; }
+        }
+
+        private static string DownloadOnce(string url, IWebProxy proxy, out int status, out string detail)
+        {
+            status = 0;
+            detail = "";
             try
             {
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.UserAgent = "clash.meta/1.18.0";
                 req.Timeout = 20000;
                 req.ReadWriteTimeout = 20000;
-                req.Proxy = null;
+                req.Proxy = proxy;
                 req.AllowAutoRedirect = true;
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                 {
+                    status = (int)resp.StatusCode;
                     string text = sr.ReadToEnd();
-                    if (text == null || text.Length < 100) { message = "内容太短，可能不是订阅"; return null; }
+                    if (text == null || text.Length < 100) { detail = "内容太短，可能不是订阅"; return null; }
                     if (text.IndexOf("proxies:", StringComparison.OrdinalIgnoreCase) < 0 &&
                         text.IndexOf("proxy-providers:", StringComparison.OrdinalIgnoreCase) < 0)
                     {
-                        message = "内容不像 Clash 配置（缺少 proxies: 段）";
+                        detail = "内容不像 Clash 配置（缺少 proxies: 段）";
                         return null;
                     }
                     return text;
                 }
             }
-            catch (Exception ex)
+            catch (WebException wex)
             {
-                message = "下载失败：" + ex.Message;
+                HttpWebResponse er = wex.Response as HttpWebResponse;
+                if (er != null) { status = (int)er.StatusCode; detail = ErrorBody(wex); }
+                else { status = 0; detail = wex.Message; }
                 return null;
             }
+            catch (Exception ex)
+            {
+                status = 0;
+                detail = ex.Message;
+                return null;
+            }
+        }
+
+        private static string DescribeFailure(int status, string detail)
+        {
+            if (status == 0)
+                return detail.Length > 0 ? "下载失败：" + detail : "下载失败：无法连接订阅服务器";
+
+            string msg = detail.Length > 0 ? "订阅服务器返回 " + status + "：" + detail : "订阅服务器返回 " + status;
+            if (status == 401 || status == 403 || status == 422)
+            {
+                msg += "\r\n服务端可能按出口 IP 鉴权：请先点「启动代理」（让请求走节点出口）再导入，" +
+                       "或到服务商网页端登录 / 授权本机 IP。";
+            }
+            return msg;
+        }
+
+        private static bool PortAlive(int port)
+        {
+            try
+            {
+                using (TcpClient c = new TcpClient())
+                {
+                    IAsyncResult ar = c.BeginConnect("127.0.0.1", port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(400)) return false;
+                    c.EndConnect(ar);
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        // 从 4xx 响应里抠出可读的错误（订阅面板常返回 {"error":"AUTH_FAIL，IP鉴权失败…"}）
+        private static string ErrorBody(WebException wex)
+        {
+            try
+            {
+                HttpWebResponse er = wex.Response as HttpWebResponse;
+                if (er == null) return "";
+                using (Stream s = er.GetResponseStream())
+                using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                {
+                    string raw = (sr.ReadToEnd() ?? "").Trim();
+                    if (raw.Length == 0) return "";
+                    try
+                    {
+                        JavaScriptSerializer js = new JavaScriptSerializer();
+                        Dictionary<string, object> d = js.DeserializeObject(raw) as Dictionary<string, object>;
+                        if (d != null)
+                        {
+                            object v;
+                            if (d.TryGetValue("error", out v) && v != null) return v.ToString();
+                            if (d.TryGetValue("message", out v) && v != null) return v.ToString();
+                        }
+                    }
+                    catch { }
+                    if (raw.Length > 140) raw = raw.Substring(0, 140) + "…";
+                    return raw;
+                }
+            }
+            catch { return ""; }
         }
 
         public static string GetUrl(string fileName)
@@ -407,7 +551,8 @@ namespace ClashKit
                 return null;
             }
 
-            string text = Download(url, out message);
+            string effectiveUrl;
+            string text = Download(url, out message, out effectiveUrl);
             if (text == null) return null;
 
             try
@@ -423,7 +568,8 @@ namespace ClashKit
                     try { display = new Uri(url).Host; } catch { display = "订阅"; }
                 }
                 try { File.WriteAllText(path + ".name", display, new UTF8Encoding(false)); } catch { }
-                try { File.WriteAllText(path + ".url", url, new UTF8Encoding(false)); } catch { }
+                // 记下真正可用的地址（备用端点生效时下次更新直接用它）
+                try { File.WriteAllText(path + ".url", effectiveUrl ?? url, new UTF8Encoding(false)); } catch { }
 
                 ProfileStore.SetActive(fileName);
                 message = "导入成功：" + display;
@@ -483,7 +629,8 @@ namespace ClashKit
             string url = GetUrl(fileName);
             if (string.IsNullOrEmpty(url)) { message = "这条订阅没有记录地址，无法更新"; return false; }
 
-            string text = Download(url, out message);
+            string effectiveUrl;
+            string text = Download(url, out message, out effectiveUrl);
             if (text == null) return false;
 
             try
@@ -495,6 +642,12 @@ namespace ClashKit
                 }
                 File.WriteAllText(path, text, new UTF8Encoding(false));
                 File.SetLastWriteTime(path, DateTime.Now);
+
+                if (!string.IsNullOrEmpty(effectiveUrl) && effectiveUrl != url)
+                {
+                    try { File.WriteAllText(path + ".url", effectiveUrl, new UTF8Encoding(false)); } catch { }
+                    Log.Write("订阅地址已切换为可用端点：" + effectiveUrl);
+                }
                 message = "已更新：" + DisplayName(fileName);
                 Log.Write("订阅已更新 " + url);
                 return true;
@@ -2256,7 +2409,8 @@ namespace ClashKit
             Button btnClose = Flat("关闭", 430, 330, 110, 30, TextSub, delegate { Close(); });
             Controls.Add(btnClose);
 
-            _lblStatus = Lbl("", 20, 374, 520, 44, TextSub);
+            _lblStatus = Lbl("", 20, 370, 520, 56, TextSub);
+            _lblStatus.Font = new Font("Microsoft YaHei UI", 8.5f);
             Controls.Add(_lblStatus);
 
             RefreshList();
