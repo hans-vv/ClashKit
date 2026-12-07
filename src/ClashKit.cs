@@ -1642,15 +1642,18 @@ namespace ClashKit
             _btnProxy.FlatAppearance.BorderColor = Line;
             cardCtl.Controls.Add(_btnProxy);
 
-            cardCtl.Controls.Add(MakeLabel("模式", 18, 158, 60, 24, new Font("Microsoft YaHei UI", 9f), TextSub));
+            cardCtl.Controls.Add(MakeLabel("模式", 18, 158, 52, 24, new Font("Microsoft YaHei UI", 9f), TextSub));
             _cmbMode = new ComboBox();
             _cmbMode.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbMode.Location = new Point(70, 154);
-            _cmbMode.Size = new Size(150, 26);
+            _cmbMode.FlatStyle = FlatStyle.Flat;
+            _cmbMode.BackColor = Color.White;
+            _cmbMode.Location = new Point(76, 154);
+            _cmbMode.Size = new Size(144, 26);
             _cmbMode.Items.AddRange(new object[] { "规则 (rule)", "全局 (global)", "直连 (direct)" });
             _cmbMode.SelectedIndex = 0;
             _cmbMode.SelectedIndexChanged += delegate { ApplyMode(); };
             cardCtl.Controls.Add(_cmbMode);
+            _cmbMode.BringToFront();
 
             Button btnFolder = MakeButton("目录", 236, 153, 76, 28, Color.FromArgb(244, 246, 249), TextSub, delegate { OpenFolder(); });
             btnFolder.FlatAppearance.BorderSize = 1;
@@ -1685,10 +1688,13 @@ namespace ClashKit
             _cardNode.Controls.Add(MakeLabel("分组", 18, 50, 44, 24, new Font("Microsoft YaHei UI", 9f), TextSub));
             _cmbGroup = new ComboBox();
             _cmbGroup.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbGroup.Location = new Point(62, 46);
-            _cmbGroup.Size = new Size(200, 26);
+            _cmbGroup.FlatStyle = FlatStyle.Flat;
+            _cmbGroup.BackColor = Color.White;
+            _cmbGroup.Location = new Point(66, 46);
+            _cmbGroup.Size = new Size(196, 26);
             _cmbGroup.SelectedIndexChanged += delegate { LoadNodes(); };
             _cardNode.Controls.Add(_cmbGroup);
+            _cmbGroup.BringToFront();
 
             _btnDelay = MakeButton("全部测速", 270, 46, 108, 28, Color.FromArgb(244, 246, 249), TextMain, delegate { TestAllDelays(); });
             _btnDelay.FlatAppearance.BorderSize = 1;
@@ -3356,6 +3362,17 @@ namespace ClashKit
         }
 
         // 检查并更新一次（--checkupdate 用，逻辑与启动时一致）
+        // 截图：抓窗口所在屏幕区域（需窗口在最前，截图模式下会 TopMost + Activate）
+        private static void SaveShot(Form f, string path)
+        {
+            Rectangle r = new Rectangle(f.Left, f.Top, f.Width, f.Height);
+            using (Bitmap b = new Bitmap(r.Width, r.Height))
+            {
+                using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
+                b.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+            }
+        }
+
         private static bool CheckUpdateOnce(out string output)
         {
             output = "";
@@ -3496,10 +3513,8 @@ namespace ClashKit
                                     dlg.Activate();
                                     Application.DoEvents();
                                     Thread.Sleep(300);
-                                    Rectangle r = dlg.Bounds;
-                                    Bitmap b = new Bitmap(r.Width, r.Height);
-                                    using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
-                                    b.Save(shotPath, System.Drawing.Imaging.ImageFormat.Png);
+                                    SaveShot(dlg, shotPath);
+
                                     Log.Write("截图已保存 " + shotPath);
                                 }
                                 catch (Exception ex)
@@ -3539,10 +3554,8 @@ namespace ClashKit
                                     dlg.Activate();
                                     Application.DoEvents();
                                     Thread.Sleep(300);
-                                    Rectangle r = dlg.Bounds;
-                                    Bitmap b = new Bitmap(r.Width, r.Height);
-                                    using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
-                                    b.Save(shotPath, System.Drawing.Imaging.ImageFormat.Png);
+                                    SaveShot(dlg, shotPath);
+
                                     Log.Write("截图已保存 " + shotPath);
                                 }
                                 catch (Exception ex)
@@ -3596,13 +3609,8 @@ namespace ClashKit
                                 shot.Form.Activate();
                                 Application.DoEvents();
                                 Thread.Sleep(500);
-                                Rectangle r = shot.Form.Bounds;
-                                Bitmap bmp = new Bitmap(r.Width, r.Height);
-                                using (Graphics g = Graphics.FromImage(bmp))
-                                {
-                                    g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
-                                }
-                                bmp.Save(outPath, System.Drawing.Imaging.ImageFormat.Png);
+                                SaveShot(shot.Form, outPath);
+
                                 Log.Write("截图已保存 " + outPath);
                             }
                             catch (Exception ex)
