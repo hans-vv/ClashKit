@@ -397,7 +397,7 @@ namespace ClashKit
                 Log.Write("走本地代理仍失败（HTTP " + status + "）：" + cand);
             }
 
-            message = DescribeFailure(lastStatus, lastDetail);
+            message = DescribeFailure(lastStatus, lastDetail, portOk);
             Log.Write("订阅下载失败 " + url + " -> " + message.Replace("\r\n", " "));
             return null;
         }
@@ -439,11 +439,11 @@ namespace ClashKit
                 {
                     status = (int)resp.StatusCode;
                     string text = sr.ReadToEnd();
-                    if (text == null || text.Length < 100) { detail = "内容太短，可能不是订阅"; return null; }
+                    if (text == null || text.Length < 100) { detail = "下载到的内容太短，可能不是订阅配置"; return null; }
                     if (text.IndexOf("proxies:", StringComparison.OrdinalIgnoreCase) < 0 &&
                         text.IndexOf("proxy-providers:", StringComparison.OrdinalIgnoreCase) < 0)
                     {
-                        detail = "内容不像 Clash 配置（缺少 proxies: 段）";
+                        detail = "内容里没有 proxies: 段，不像 Clash 配置";
                         return null;
                     }
                     return text;
@@ -464,18 +464,83 @@ namespace ClashKit
             }
         }
 
-        private static string DescribeFailure(int status, string detail)
+        // 把技术性失败翻译成「发生了什么 + 你该怎么做」，最多三行，适配导入框的状态标签
+        private static string DescribeFailure(int status, string detail, bool triedProxy)
         {
-            if (status == 0)
-                return detail.Length > 0 ? "下载失败：" + detail : "下载失败：无法连接订阅服务器";
+            string server = ServerHint(detail);
 
-            string msg = detail.Length > 0 ? "订阅服务器返回 " + status + "：" + detail : "订阅服务器返回 " + status;
-            if (status == 401 || status == 403 || status == 422)
+            if (status == 0)
             {
-                msg += "\r\n服务端可能按出口 IP 鉴权：请先点「启动代理」（让请求走节点出口）再导入，" +
-                       "或到服务商网页端登录 / 授权本机 IP。";
+                return "没能连上订阅服务器。\r\n" +
+                       "可能是网络不通、地址写错了，或者这条链接需要用代理访问。\r\n" +
+                       "检查一下地址，再点一次「导入并启用」。";
             }
-            return msg;
+
+            // HTTP 通了但内容不对（不是 Clash 配置 / 太短）
+            if (status == 200 && detail.Length > 0)
+            {
+                return "这个地址能打开，但拿到的不是 Clash 配置。\r\n" +
+                       "确认服务商页面里选的是 Clash 格式；也可以直接下载文件后点「从文件导入」。";
+            }
+
+            if (status == 401 || status == 403)
+            {
+                string head = "服务商拒绝了这次请求（HTTP " + status + "），通常是没登录或本机 IP 不在白名单。";
+                if (server.Length > 0 && server != "需要登录 / IP 未授权") head += "服务端说：" + server + "。";
+                string tail = triedProxy
+                    ? "直连和走代理都试过了：到服务商网站登录一下，或让对方授权你的 IP。\r\n" +
+                      "也可以用浏览器打开订阅链接下载文件，再点「从文件导入」。"
+                    : "先点「启动代理」，让请求从节点出去，再点一次「导入并启用」。";
+                return head + "\r\n" + tail;
+            }
+
+            if (status == 422)
+            {
+                string head = "服务商不认这次请求（HTTP 422）。";
+                if (server.Length > 0 && server != "需要登录 / IP 未授权") head += "服务端说：" + server + "。";
+                string tail = triedProxy
+                    ? "直连和走代理都试过了：可能是链接已失效，或需要在服务商网站登录。\r\n" +
+                      "备选方案：浏览器打开链接下载配置，再点「从文件导入」。"
+                    : "这类链接常常只允许从节点访问，先点「启动代理」再导入试试。";
+                return head + "\r\n" + tail;
+            }
+
+            if (status == 404)
+            {
+                return "订阅地址打不开（HTTP 404）。\r\n" +
+                       "链接可能已经失效或被服务商换掉了，回网页重新复制一次。";
+            }
+
+            if (status >= 500)
+            {
+                return "服务商那边出错了（HTTP " + status + "），不是你的问题。\r\n" +
+                       "过几分钟再试一次；一直这样就联系服务商。";
+            }
+
+            return "下载没能完成（HTTP " + status + "）。\r\n" +
+                   "确认链接是否正确；也可以用浏览器下载配置后点「从文件导入」。" +
+                   (server.Length > 0 ? "\r\n服务端提示：" + server : "");
+        }
+
+        // 把服务端原文压成一句人话
+        private static string ServerHint(string detail)
+        {
+            if (string.IsNullOrEmpty(detail)) return "";
+            if (detail.IndexOf("AUTH_FAIL", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                detail.IndexOf("鉴权", StringComparison.Ordinal) >= 0 ||
+                detail.IndexOf("登陆", StringComparison.Ordinal) >= 0 ||
+                detail.IndexOf("登录", StringComparison.Ordinal) >= 0)
+            {
+                return "需要登录 / IP 未授权";
+            }
+            if (detail.IndexOf("proxies:", StringComparison.OrdinalIgnoreCase) < 0 &&
+                (detail.IndexOf("配置", StringComparison.Ordinal) >= 0 || detail.IndexOf("订阅", StringComparison.Ordinal) >= 0))
+            {
+                return "服务端返回的内容不是 Clash 配置";
+            }
+            string d = detail.Replace("\r", " ").Replace("\n", " ").Trim();
+            if (d.Length > 50) d = d.Substring(0, 50) + "…";
+            return d;
         }
 
         private static bool PortAlive(int port)
@@ -543,11 +608,11 @@ namespace ClashKit
         {
             message = "";
             url = (url ?? "").Trim();
-            if (url.Length == 0) { message = "订阅地址为空"; return null; }
+            if (url.Length == 0) { message = "还没填订阅地址。"; return null; }
             if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
                 !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             {
-                message = "只支持 http/https 地址";
+                message = "地址要以 http:// 或 https:// 开头。";
                 return null;
             }
 
@@ -572,13 +637,13 @@ namespace ClashKit
                 try { File.WriteAllText(path + ".url", effectiveUrl ?? url, new UTF8Encoding(false)); } catch { }
 
                 ProfileStore.SetActive(fileName);
-                message = "导入成功：" + display;
+                message = "订阅已导入并启用：" + display;
                 Log.Write("导入订阅成功 " + url + " -> " + fileName);
                 return path;
             }
             catch (Exception ex)
             {
-                message = "保存失败：" + ex.Message;
+                message = "没能把配置保存到磁盘：" + ex.Message;
                 return null;
             }
         }
@@ -591,14 +656,14 @@ namespace ClashKit
             try
             {
                 localPath = (localPath ?? "").Trim().Trim('"');
-                if (!File.Exists(localPath)) { message = "文件不存在：" + localPath; return null; }
+                if (!File.Exists(localPath)) { message = "找不到这个文件：" + localPath; return null; }
 
                 string text = File.ReadAllText(localPath, Encoding.UTF8);
-                if (text == null || text.Length < 50) { message = "文件内容太短，可能不是配置"; return null; }
+                if (text == null || text.Length < 50) { message = "文件内容太短，不像配置"; return null; }
                 if (text.IndexOf("proxies:", StringComparison.OrdinalIgnoreCase) < 0 &&
                     text.IndexOf("proxy-providers:", StringComparison.OrdinalIgnoreCase) < 0)
                 {
-                    message = "文件不像 Clash 配置（缺少 proxies: 段）";
+                    message = "文件里没有 proxies: 段，不像 Clash 配置";
                     return null;
                 }
 
@@ -612,13 +677,13 @@ namespace ClashKit
                 try { File.WriteAllText(path + ".name", display, new UTF8Encoding(false)); } catch { }
 
                 ProfileStore.SetActive(fileName);
-                message = "已从文件导入：" + display;
+                message = "已从文件导入并启用：" + display;
                 Log.Write("从文件导入配置 " + localPath + " -> " + fileName);
                 return path;
             }
             catch (Exception ex)
             {
-                message = "导入失败：" + ex.Message;
+                message = "这个文件读不了：" + ex.Message;
                 return null;
             }
         }
@@ -627,7 +692,7 @@ namespace ClashKit
         {
             message = "";
             string url = GetUrl(fileName);
-            if (string.IsNullOrEmpty(url)) { message = "这条订阅没有记录地址，无法更新"; return false; }
+            if (string.IsNullOrEmpty(url)) { message = "这条订阅是本地文件导入的，没有来源地址，不能在线更新。"; return false; }
 
             string effectiveUrl;
             string text = Download(url, out message, out effectiveUrl);
@@ -648,13 +713,13 @@ namespace ClashKit
                     try { File.WriteAllText(path + ".url", effectiveUrl, new UTF8Encoding(false)); } catch { }
                     Log.Write("订阅地址已切换为可用端点：" + effectiveUrl);
                 }
-                message = "已更新：" + DisplayName(fileName);
+                message = "订阅已更新：" + DisplayName(fileName);
                 Log.Write("订阅已更新 " + url);
                 return true;
             }
             catch (Exception ex)
             {
-                message = "保存失败：" + ex.Message;
+                message = "没能把配置保存到磁盘：" + ex.Message;
                 return false;
             }
         }
@@ -2409,7 +2474,7 @@ namespace ClashKit
             Button btnClose = Flat("关闭", 430, 330, 110, 30, TextSub, delegate { Close(); });
             Controls.Add(btnClose);
 
-            _lblStatus = Lbl("", 20, 370, 520, 56, TextSub);
+            _lblStatus = Lbl("", 20, 362, 520, 72, TextSub);
             _lblStatus.Font = new Font("Microsoft YaHei UI", 8.5f);
             Controls.Add(_lblStatus);
 
@@ -2465,14 +2530,14 @@ namespace ClashKit
             if (url.Length == 0)
             {
                 _lblStatus.ForeColor = Danger;
-                _lblStatus.Text = "请先填写订阅地址";
+                _lblStatus.Text = "请先粘贴订阅地址";
                 return;
             }
 
             _btnImport.Enabled = false;
             _btnImport.Text = "下载中…";
             _lblStatus.ForeColor = TextSub;
-            _lblStatus.Text = "正在下载订阅，最长等 20 秒…";
+            _lblStatus.Text = "正在下载订阅，请稍等（最长 20 秒）…";
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -2546,7 +2611,7 @@ namespace ClashKit
             if (string.IsNullOrEmpty(SubscriptionImporter.GetUrl(it.File)))
             {
                 _lblStatus.ForeColor = TextSub;
-                _lblStatus.Text = "这条订阅没有记录地址，无法更新；重新导入一次即可";
+                _lblStatus.Text = "这条订阅是本地文件导入的，没有来源地址。重新导入一次带地址的订阅就能在线更新。";
                 return;
             }
 
@@ -2928,7 +2993,7 @@ namespace ClashKit
                 if (!_skipSystemProxy) SystemProxy.Disable();
                 if (!Program.BatchMode)
                 {
-                    MessageBox.Show("ClashKit 启动失败：\r\n\r\n" + ex.Message, "ClashKit",
+                    MessageBox.Show("ClashKit 启动时出错了：\r\n\r\n" + ex.Message, "ClashKit",
                         MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             }
@@ -2983,13 +3048,13 @@ namespace ClashKit
             string active = ProfileStore.ActiveName();
             if (string.IsNullOrEmpty(active))
             {
-                MessageBox.Show("当前没有使用 ClashKit 导入的订阅（可能用的是 Clash for Windows 的配置），无法更新。\r\n请先用「导入订阅地址…」或「从文件导入…」。",
+                MessageBox.Show("现在还没有通过 ClashKit 导入的订阅。\r\n先点「导入订阅地址…」或「从文件导入…」，导入后就能在线更新了。",
                     "ClashKit", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             if (string.IsNullOrEmpty(SubscriptionImporter.GetUrl(active)))
             {
-                MessageBox.Show("这条订阅没有记录地址（例如是从文件导入的），无法在线更新。\r\n请重新导入一次带地址的订阅。",
+                MessageBox.Show("这条订阅是从本地文件导入的，没有来源地址。\r\n重新导入一次带地址的订阅，就能在线更新了。",
                     "ClashKit", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
