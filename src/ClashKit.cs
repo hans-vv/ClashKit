@@ -3239,7 +3239,8 @@ namespace ClashKit
             if (_exiting) return;
             _exiting = true;
             try { Core.Stop(); } catch { }
-            try { SystemProxy.Disable(); } catch { }
+            // 截图/批处理模式（_skipSystemProxy）不碰系统代理，避免误关正在运行的实例
+            if (!_skipSystemProxy) { try { SystemProxy.Disable(); } catch { } }
             try { _tray.Visible = false; _tray.Dispose(); } catch { }
             Log.Write("ClashKit 已退出，代理已清理");
         }
