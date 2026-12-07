@@ -2423,74 +2423,214 @@ namespace ClashKit
         {
             _ctx = ctx;
             Text = "导入订阅";
-            ClientSize = new Size(560, 438);
+            ClientSize = new Size(620, 566);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            BackColor = Color.White;
+            BackColor = Color.FromArgb(246, 247, 249);
             Font = new Font("Microsoft YaHei UI", 9f);
             Icon = KitContext.MakeIcon();
 
-            Controls.Add(Lbl("订阅地址（Clash 格式，http / https）", 20, 16, 520, 22, TextSub));
+            // ---------- 顶部标题 ----------
+            Panel header = new Panel();
+            header.Location = new Point(0, 0);
+            header.Size = new Size(620, 76);
+            header.BackColor = Color.White;
+            header.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (SolidBrush b = new SolidBrush(Accent)) e.Graphics.FillRectangle(b, 0, 0, 620, 3);
+                using (Pen p = new Pen(Line)) e.Graphics.DrawLine(p, 0, 75, 620, 75);
+            };
+            Controls.Add(header);
+
+            Label title = new Label();
+            title.Text = "导入订阅";
+            title.Font = new Font("Microsoft YaHei UI", 15f, FontStyle.Bold);
+            title.ForeColor = TextMain;
+            title.BackColor = Color.Transparent;
+            title.Location = new Point(22, 14);
+            title.Size = new Size(300, 30);
+            header.Controls.Add(title);
+
+            Label subtitle = new Label();
+            subtitle.Text = "粘贴订阅地址，或导入浏览器下载好的配置文件";
+            subtitle.Font = new Font("Microsoft YaHei UI", 8.5f);
+            subtitle.ForeColor = TextSub;
+            subtitle.BackColor = Color.Transparent;
+            subtitle.Location = new Point(24, 46);
+            subtitle.Size = new Size(560, 20);
+            header.Controls.Add(subtitle);
+
+            // ---------- 订阅地址 ----------
+            Controls.Add(Lbl("订阅地址（Clash 格式，http / https）", 22, 92, 576, 20, TextSub));
             _txtUrl = new TextBox();
-            _txtUrl.Location = new Point(20, 40);
-            _txtUrl.Size = new Size(520, 26);
-            _txtUrl.Font = new Font("Consolas", 9f);
+            _txtUrl.Location = new Point(22, 114);
+            _txtUrl.Size = new Size(576, 30);
+            _txtUrl.Font = new Font("Consolas", 10f);
+            _txtUrl.BorderStyle = BorderStyle.FixedSingle;
             Controls.Add(_txtUrl);
 
-            Controls.Add(Lbl("备注名（可选，留空自动取域名）", 20, 74, 520, 22, TextSub));
+            Controls.Add(Lbl("备注名（可选，留空自动取域名）", 22, 154, 300, 20, TextSub));
             _txtName = new TextBox();
-            _txtName.Location = new Point(20, 98);
-            _txtName.Size = new Size(240, 26);
+            _txtName.Location = new Point(22, 176);
+            _txtName.Size = new Size(300, 28);
+            _txtName.BorderStyle = BorderStyle.FixedSingle;
             Controls.Add(_txtName);
 
-            _btnImport = new Button();
-            _btnImport.Text = "导入并启用";
-            _btnImport.Location = new Point(268, 96);
-            _btnImport.Size = new Size(272, 30);
-            _btnImport.FlatStyle = FlatStyle.Flat;
-            _btnImport.FlatAppearance.BorderSize = 0;
-            _btnImport.BackColor = Accent;
-            _btnImport.ForeColor = Color.White;
-            _btnImport.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
-            _btnImport.Cursor = Cursors.Hand;
-            _btnImport.UseVisualStyleBackColor = false;
+            _btnImport = Btn("导入并启用", 340, 174, 258, 34, Accent, Color.White, 0, true);
             _btnImport.Click += delegate { DoImport(); };
             Controls.Add(_btnImport);
 
-            Button btnFile = Flat("从文件导入…", 20, 136, 150, 28, TextMain, delegate { PickFile(); });
+            // ---------- 其它导入方式 ----------
+            Button btnFile = Btn("从文件导入…", 22, 224, 186, 32, Color.White, TextMain, 1, false);
+            btnFile.Click += delegate { PickFile(); };
             Controls.Add(btnFile);
 
-            Button btnBrowser = Flat("用浏览器打开", 178, 136, 150, 28, TextMain, delegate { OpenInBrowser(); });
+            Button btnBrowser = Btn("用浏览器打开", 214, 224, 186, 32, Color.White, TextMain, 1, false);
+            btnBrowser.Click += delegate { OpenInBrowser(); };
             Controls.Add(btnBrowser);
 
-            Button btnLatest = Flat("导入最新下载", 336, 136, 204, 28, TextMain, delegate { ImportLatestDownload(); });
+            Button btnLatest = Btn("导入最新下载", 406, 224, 192, 32, Color.White, TextMain, 1, false);
+            btnLatest.Click += delegate { ImportLatestDownload(); };
             Controls.Add(btnLatest);
 
-            Controls.Add(Lbl("已导入的订阅（双击使用）", 20, 176, 520, 22, TextSub));
+            // ---------- 已导入的订阅 ----------
+            Panel listHead = new Panel();
+            listHead.Location = new Point(22, 274);
+            listHead.Size = new Size(576, 24);
+            listHead.BackColor = Color.Transparent;
+            Controls.Add(listHead);
+
+            Label listTitle = new Label();
+            listTitle.Text = "已导入的订阅";
+            listTitle.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
+            listTitle.ForeColor = TextMain;
+            listTitle.BackColor = Color.Transparent;
+            listTitle.Location = new Point(0, 2);
+            listTitle.Size = new Size(200, 22);
+            listHead.Controls.Add(listTitle);
+
+            Label listHint = new Label();
+            listHint.Text = "双击可直接使用";
+            listHint.Font = new Font("Microsoft YaHei UI", 8.5f);
+            listHint.ForeColor = TextSub;
+            listHint.TextAlign = ContentAlignment.MiddleRight;
+            listHint.BackColor = Color.Transparent;
+            listHint.Location = new Point(376, 3);
+            listHint.Size = new Size(200, 20);
+            listHead.Controls.Add(listHint);
+
+            Panel listWrap = new Panel();
+            listWrap.Location = new Point(22, 300);
+            listWrap.Size = new Size(576, 150);
+            listWrap.BackColor = Color.White;
+            listWrap.Region = new Region(MainForm.RoundPath(new Rectangle(0, 0, 576, 150), 10));
+            listWrap.Paint += delegate(object s, PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath path = MainForm.RoundPath(new Rectangle(0, 0, 575, 149), 10))
+                using (Pen p = new Pen(Line)) e.Graphics.DrawPath(p, path);
+            };
+            Controls.Add(listWrap);
 
             _lst = new ListBox();
-            _lst.Location = new Point(20, 200);
-            _lst.Size = new Size(520, 118);
+            _lst.Location = new Point(10, 10);
+            _lst.Size = new Size(556, 130);
             _lst.Font = new Font("Microsoft YaHei UI", 9f);
+            _lst.BorderStyle = BorderStyle.None;
+            _lst.BackColor = Color.White;
+            _lst.DrawMode = DrawMode.OwnerDrawFixed;
+            _lst.ItemHeight = 32;
+            _lst.IntegralHeight = false;
+            _lst.DrawItem += delegate(object s, DrawItemEventArgs e)
+            {
+                DrawSubItem(e);
+            };
             _lst.DoubleClick += delegate { UseSelected(); };
-            Controls.Add(_lst);
+            listWrap.Controls.Add(_lst);
 
-            Button btnUse = Flat("使用选中", 20, 330, 110, 30, TextMain, delegate { UseSelected(); });
+            // ---------- 底部操作 ----------
+            Button btnUse = Btn("使用选中", 22, 464, 150, 38, Accent, Color.White, 0, true);
+            btnUse.Click += delegate { UseSelected(); };
             Controls.Add(btnUse);
-            Button btnUpd = Flat("更新选中", 140, 330, 110, 30, TextMain, delegate { UpdateSelected(); });
+
+            Button btnUpd = Btn("更新选中", 182, 464, 130, 38, Color.White, TextMain, 1, false);
+            btnUpd.Click += delegate { UpdateSelected(); };
             Controls.Add(btnUpd);
-            Button btnDel = Flat("删除选中", 260, 330, 110, 30, TextMain, delegate { DeleteSelected(); });
+
+            Button btnDel = Btn("删除选中", 322, 464, 130, 38, Color.White, Danger, 1, false);
+            btnDel.Click += delegate { DeleteSelected(); };
             Controls.Add(btnDel);
-            Button btnClose = Flat("关闭", 430, 330, 110, 30, TextSub, delegate { Close(); });
+
+            Button btnClose = Btn("关闭", 468, 464, 130, 38, Color.FromArgb(240, 242, 245), TextSub, 0, false);
+            btnClose.Click += delegate { Close(); };
             Controls.Add(btnClose);
 
-            _lblStatus = Lbl("", 20, 362, 520, 72, TextSub);
+            _lblStatus = Lbl("", 22, 512, 576, 48, TextSub);
             _lblStatus.Font = new Font("Microsoft YaHei UI", 8.5f);
             Controls.Add(_lblStatus);
 
             RefreshList();
+        }
+
+        // 列表项：左边名称（使用中的加圆点和加粗），右边时间
+        private void DrawSubItem(DrawItemEventArgs e)
+        {
+            if (e.Index < 0) return;
+            SubItem it = _lst.Items[e.Index] as SubItem;
+            if (it == null) return;
+
+            bool sel = (e.State & DrawItemState.Selected) != 0;
+            Color bg = sel ? Color.FromArgb(238, 244, 252) : (it.Active ? Color.FromArgb(241, 250, 244) : Color.White);
+            using (SolidBrush b = new SolidBrush(bg)) e.Graphics.FillRectangle(b, e.Bounds);
+
+            int left = e.Bounds.X + 14;
+            if (it.Active)
+            {
+                using (SolidBrush dot = new SolidBrush(Accent))
+                    e.Graphics.FillEllipse(dot, e.Bounds.X + 8, e.Bounds.Y + 12, 7, 7);
+                left = e.Bounds.X + 24;
+            }
+
+            using (Font f = new Font("Microsoft YaHei UI", 9f, it.Active ? FontStyle.Bold : FontStyle.Regular))
+            using (SolidBrush t = new SolidBrush(it.Active ? Color.FromArgb(24, 100, 55) : TextMain))
+                e.Graphics.DrawString(it.Name, f, t, left, e.Bounds.Y + 7);
+
+            string right = it.When.ToString("MM-dd HH:mm") + (it.Active ? "  ·  使用中" : "");
+            using (Font f2 = new Font("Microsoft YaHei UI", 8f))
+            using (SolidBrush t2 = new SolidBrush(TextSub))
+            {
+                SizeF sz = e.Graphics.MeasureString(right, f2);
+                e.Graphics.DrawString(right, f2, t2, e.Bounds.Right - sz.Width - 12, e.Bounds.Y + 9);
+            }
+
+            if (e.Index < _lst.Items.Count - 1)
+            {
+                using (Pen p = new Pen(Color.FromArgb(242, 244, 247)))
+                    e.Graphics.DrawLine(p, e.Bounds.X + 10, e.Bounds.Bottom - 1, e.Bounds.Right - 10, e.Bounds.Bottom - 1);
+            }
+        }
+
+        // 统一风格的圆角按钮
+        private static Button Btn(string text, int x, int y, int w, int h, Color bg, Color fg, int border, bool bold)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.Location = new Point(x, y);
+            b.Size = new Size(w, h);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = border;
+            b.FlatAppearance.BorderColor = (bg == Color.White && fg == Danger) ? Color.FromArgb(232, 190, 192) : Line;
+            b.BackColor = bg;
+            b.ForeColor = fg;
+            b.Font = new Font("Microsoft YaHei UI", bold ? 9.5f : 9f, bold ? FontStyle.Bold : FontStyle.Regular);
+            b.Cursor = Cursors.Hand;
+            b.UseVisualStyleBackColor = false;
+            b.FlatAppearance.MouseOverBackColor = ControlPaint.Light(bg, 0.16f);
+            b.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(bg, 0.05f);
+            b.Region = new Region(MainForm.RoundPath(new Rectangle(0, 0, w, h), Math.Min(9, h / 2)));
+            return b;
         }
 
         private static Label Lbl(string text, int x, int y, int w, int h, Color c)
@@ -2504,21 +2644,6 @@ namespace ClashKit
             return l;
         }
 
-        private static Button Flat(string text, int x, int y, int w, int h, Color fg, EventHandler onClick)
-        {
-            Button b = new Button();
-            b.Text = text;
-            b.Location = new Point(x, y);
-            b.Size = new Size(w, h);
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderSize = 1;
-            b.FlatAppearance.BorderColor = Line;
-            b.BackColor = Color.FromArgb(244, 246, 249);
-            b.ForeColor = fg;
-            b.Cursor = Cursors.Hand;
-            b.Click += onClick;
-            return b;
-        }
 
         internal void SetStatusForShot(string text, bool ok) { ShowStatus(text, ok); }
 
@@ -3363,13 +3488,20 @@ namespace ClashKit
         }
 
         // 检查并更新一次（--checkupdate 用，逻辑与启动时一致）
-        // 截图：抓窗口所在屏幕区域（需窗口在最前，截图模式下会 TopMost + Activate）
+        // 截图：默认抓屏；设 CLASHKIT_SHOT_MODE=bitmap 时改为离屏渲染（窗口被遮挡也能出图）
         private static void SaveShot(Form f, string path)
         {
             Rectangle r = new Rectangle(f.Left, f.Top, f.Width, f.Height);
             using (Bitmap b = new Bitmap(r.Width, r.Height))
             {
-                using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
+                if (string.Equals(Environment.GetEnvironmentVariable("CLASHKIT_SHOT_MODE"), "bitmap", StringComparison.OrdinalIgnoreCase))
+                {
+                    f.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height));
+                }
+                else
+                {
+                    using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
+                }
                 b.Save(path, System.Drawing.Imaging.ImageFormat.Png);
             }
         }
