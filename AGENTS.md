@@ -107,6 +107,7 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 | 下拉框/标签不要靠得太近 | 曾因「模式」标签宽 60px、下拉框从 70px 起，重叠 8px 把「规则」首字切掉 |
 | 危险操作按钮用红色描边，主操作才用绿色实心 | 导入窗口四个按钮曾全是同款灰底，分不清主次 |
 | 截图被别的窗口挡住时，用 `CLASHKIT_SHOT_MODE=bitmap` | 抓屏会拍到前台窗口；离屏渲染不受遮挡（但会丢 ComboBox 文字） |
+
 ## 踩过的坑（别重复）
 
 | 坑 | 说明 |
