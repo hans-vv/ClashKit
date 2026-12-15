@@ -55,24 +55,26 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 | 行 | 类型 | 职责 |
 |---|---|---|
 | 29 | `Paths` | 路径解析（支持 `CLASHKIT_HOME` / `CLASHKIT_CLASH_HOME` 覆盖） |
-| 59 | `Log` | 文件日志 + 内存环形缓冲（界面读缓冲） |
-| 88 | `CoreLogBuffer` | 内核输出缓冲 |
-| 114 | `Settings` | `settings.ini` 读写（可 Reload/Persist） |
-| 175 | **`SystemProxy`** | **代理两处状态读写 + WinINET 通知（最关键的 60 行）** |
-| 298 | `ProfileStore` | 订阅文件管理（`profiles\`、active、删除） |
-| 349 | `SubscriptionImporter` | URL/文件导入、更新、`.url`/`.name` 旁注、代理回退与 `/x/`⇄`/s/` 端点切换 |
-| 745 | `ConfigBuilder` | 生成 `runtime.yaml`（覆盖项 + Mihomo→旧内核兼容降级） |
-| 910 | `ClashApi` | 内核 REST API（`Proxy=null` 防自环） |
-| 1097 | `SelectionSync` | 把 `list.yml` 里的分组选择同步给内核 |
-| 1141 | `CoreRunner` | 内核对生命周期：探端口 → 启动 → 等端口 → 等 API → 异常退出回调 |
-| 1479 | `Watchdog` | `--watch <pid>`：`WaitForExit` 等父进程死，清代理 + 收尸 |
-| 1517 | `MainForm` | 主界面：状态胶囊、控制卡、节点列表（单击高亮 / 双击启用）、流量、可折叠日志 |
-| 2419 | `ImportForm` | 导入订阅对话框（URL / 文件 / 浏览器打开 / 导入最新下载） |
-| 2894 | `CloseChoice` | 关闭确认的枚举（Tray / Exit） |
-| 2896 | `CloseConfirmForm` | 关闭确认框 |
-| 2988 | `KitContext` | 托盘 + 生命周期（`StartProxy` / `StopProxy` / `Cleanup` / `HandleCloseRequest` / `ReloadProfile`） |
-| 3408 | `SelfTest` | 16 项自检 |
-| 3492 | `Program` | 入口与命令行分发 |
+| 60 | `Log` | 文件日志 + 内存环形缓冲（界面读缓冲） |
+| 89 | `CoreLogBuffer` | 内核输出缓冲 |
+| 115 | `Settings` | `settings.ini` 读写（可 Reload/Persist） |
+| 176 | **`SystemProxy`** | **代理两处状态读写 + WinINET 通知（最关键的 60 行）** |
+| 299 | `ProfileStore` | 订阅文件管理（`profiles\`、active、删除） |
+| 350 | `SubscriptionImporter` | URL/文件导入、更新、`.url`/`.name` 旁注、代理回退与 `/x/`⇄`/s/` 端点切换 |
+| 746 | **`DirectRules`** | **不走代理的域名：解析/校验/保存（`direct-domains.txt`）** |
+| 870 | `ConfigBuilder` | 生成 `runtime.yaml`（覆盖项 + Mihomo→旧内核兼容降级 + 注入直连规则） |
+| 1093 | `ClashApi` | 内核 REST API（`Proxy=null` 防自环；含 `ReloadConfig` 热重载） |
+| 1292 | `SelectionSync` | 把 `list.yml` 里的分组选择同步给内核 |
+| 1336 | `CoreRunner` | 内核对生命周期：探端口 → 启动 → 等端口 → 等 API → 异常退出回调 |
+| 1674 | `Watchdog` | `--watch <pid>`：`WaitForExit` 等父进程死，清代理 + 收尸 |
+| 1712 | `MainForm` | 主界面：状态胶囊、控制卡（含「不走代理的域名…」）、节点列表（单击高亮 / 双击启用）、流量、可折叠日志 |
+| 2593 | `ImportForm` | 导入订阅对话框（URL / 文件 / 浏览器打开 / 导入最新下载 /「启动时检查订阅更新」勾选框） |
+| 3092 | `DirectDomainsForm` | 不走代理的域名编辑对话框 |
+| 3268 | `CloseChoice` | 关闭确认的枚举（Tray / Exit） |
+| 3270 | `CloseConfirmForm` | 关闭确认框 |
+| 3362 | `KitContext` | 托盘 + 生命周期（`StartProxy` / `StopProxy` / `Cleanup` / `HandleCloseRequest` / `ReloadProfile`） |
+| 3785 | `SelfTest` | 19 项自检 |
+| 3881 | `Program` | 入口与命令行分发 |
 
 其它文件：
 
@@ -87,7 +89,7 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 | `scripts/release.ps1` | 发版（`-Bump` / `-Publish` / `-DryRun`） |
 | `scripts/hooks/pre-commit` | 版本变化时自动打包 |
 
-## 六条不变量（改代码必须守住）
+## 七条不变量（改代码必须守住）
 
 1. **开代理必须在「端口在听 + API 可用」之后**，否则开机/启动瞬间会出现「代理开了、内核没起来」的假断网。
 2. **关代理的顺序不能改**：
@@ -97,6 +99,7 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 4. **改内核/代理状态都要写日志**，否则线上只能靠猜。
 5. **订阅导入失败不得破坏现有文件**；写盘前先校验（必须含 `proxies:` 或 `proxy-providers:`）。
 6. **安装包/仓库不得包含用户订阅地址**。曾逐字节扫描核对过 `ghp_` / `ththsub` / token。
+7. **直连规则必须插在 `rules:` 最前，且只生成白名单规则类型**（DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR）。非法输入在保存前拒绝；注入失败退回原配置，绝不阻止内核启动。
 
 ## 界面交互约定
 
@@ -146,7 +149,7 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 
 1. `.\scripts\build.ps1`
 2. 把 `build\ClashKit.exe` 覆盖到 `%LOCALAPPDATA%\ClashKit\`（先结束进程）
-3. `--selftest`，期望 **16 passed, 0 failed**
+3. `--selftest`，期望 **19 passed, 0 failed**
 4. 涉及界面：`ClashKit.exe --screenshot out.png`（运行态）/ `stopped`（停止态）/ `close`（关闭确认框）/ `import`（导入对话框）；被遮挡时先设 `$env:CLASHKIT_SHOT_MODE='bitmap'`
 5. 涉及安装器：`build-installer.ps1` 后静默装到临时目录验证，再 `/silent` 卸载
 

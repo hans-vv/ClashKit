@@ -50,6 +50,7 @@ namespace ClashKit
         public static string AppLog { get { return Path.Combine(BaseDir, "clashkit.log"); } }
         public static string CorePid { get { return Path.Combine(BaseDir, "core.pid"); } }
         public static string SelfTestLog { get { return Path.Combine(BaseDir, "selftest.log"); } }
+        public static string DirectDomains { get { return Path.Combine(BaseDir, "direct-domains.txt"); } }
 
         public static void Ensure() { Directory.CreateDirectory(BaseDir); }
     }
@@ -740,6 +741,130 @@ namespace ClashKit
         }
     }
 
+    // ================================================================== 直连域名（不走代理）
+
+    internal static class DirectRules
+    {
+        public const int MaxCount = 500;
+
+        public static string FilePath { get { return Paths.DirectDomains; } }
+
+        // 读取文件里有效的规则（不含 "- " 前缀）；invalid 返回无法识别的行
+        public static List<string> LoadRules(out List<string> invalid)
+        {
+            invalid = new List<string>();
+            List<string> rules = new List<string>();
+            if (!File.Exists(FilePath)) return rules;
+            string[] lines;
+            try { lines = File.ReadAllLines(FilePath, Encoding.UTF8); }
+            catch { return rules; }
+            foreach (string raw in lines)
+            {
+                string line = (raw ?? "").Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                string rule = ToRule(line);
+                if (rule == null) { invalid.Add(line); continue; }
+                if (!rules.Contains(rule)) rules.Add(rule);
+                if (rules.Count >= MaxCount) break;
+            }
+            return rules;
+        }
+
+        // 把一行输入转成 mihomo 规则；无法识别返回 null
+        //   example.com  -> DOMAIN-SUFFIX（含子域）
+        //   =a.b.com     -> DOMAIN（精确）
+        //   *.a.b.com    -> DOMAIN-SUFFIX
+        //   keyword      -> DOMAIN-KEYWORD（模糊）
+        //   1.2.3.4/24   -> IP-CIDR
+        public static string ToRule(string input)
+        {
+            string s = (input ?? "").Trim();
+            if (s.Length == 0) return null;
+
+            if (s.StartsWith("=", StringComparison.Ordinal))
+            {
+                string d0 = NormalizeHost(s.Substring(1));
+                return d0 == null ? null : "DOMAIN," + d0 + ",DIRECT";
+            }
+
+            if (s.IndexOf("://", StringComparison.Ordinal) >= 0)
+            {
+                try { s = new Uri(s).Host; }
+                catch { return null; }
+            }
+
+            int slash = s.IndexOf('/');
+            if (slash > 0)
+            {
+                string head = s.Substring(0, slash);
+                string tail = s.Substring(slash + 1);
+                IPAddress ip;
+                int bits;
+                if (IPAddress.TryParse(head, out ip) && int.TryParse(tail, out bits))
+                {
+                    int max = head.IndexOf(':') >= 0 ? 128 : 32;
+                    if (bits >= 0 && bits <= max) return "IP-CIDR," + head + "/" + bits + ",DIRECT";
+                }
+                s = head;   // 域名后面带路径：去掉路径
+            }
+
+            if (s.StartsWith("*.", StringComparison.Ordinal)) s = s.Substring(2);
+            else if (s.StartsWith("*", StringComparison.Ordinal)) s = s.Substring(1);
+
+            string h = NormalizeHost(s);
+            if (h == null) return null;
+
+            IPAddress addr;
+            if (IPAddress.TryParse(h, out addr))
+            {
+                return "IP-CIDR," + h + (h.IndexOf(':') >= 0 ? "/128" : "/32") + ",DIRECT";
+            }
+
+            return h.IndexOf('.') >= 0
+                ? "DOMAIN-SUFFIX," + h + ",DIRECT"
+                : "DOMAIN-KEYWORD," + h + ",DIRECT";
+        }
+
+        private static string NormalizeHost(string s)
+        {
+            string h = (s ?? "").Trim().Trim('.').ToLowerInvariant();
+            if (h.Length == 0 || h.Length > 253) return null;
+            foreach (char c in h)
+            {
+                bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+                if (!ok) return null;
+            }
+            if (h.Contains("..")) return null;
+            return h;
+        }
+
+        // 校验并保存；返回 null 表示成功，否则是给用户看的错误说明
+        public static string Save(string text)
+        {
+            string[] lines = (text ?? "").Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+            List<string> bad = new List<string>();
+            int n = 0;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                if (ToRule(line) == null) bad.Add("第 " + (i + 1) + " 行：" + line);
+                else n++;
+            }
+            if (bad.Count > 0)
+                return "这些行无法识别（应为域名、关键字、=精确域名、*.通配 或 IP/24）：\r\n" + string.Join("\r\n", bad.ToArray());
+            if (n > MaxCount) return "规则太多（" + n + " 条），上限 " + MaxCount + " 条。";
+
+            try
+            {
+                Paths.Ensure();
+                File.WriteAllText(FilePath, (text ?? "").TrimEnd() + "\r\n", new UTF8Encoding(false));
+                Log.Write("直连域名已保存：" + n + " 条");
+                return null;
+            }
+            catch (Exception ex) { return "保存失败：" + ex.Message; }
+        }
+    }
     // ================================================================== 运行配置
 
     internal static class ConfigBuilder
@@ -888,6 +1013,7 @@ namespace ClashKit
             sb.AppendLine("secret: \"\"");
 
             List<string> normalized = NormalizeYaml(File.ReadAllLines(profile, Encoding.UTF8));
+            List<string> kept = new List<string>();
             foreach (string line in normalized)
             {
                 bool skip = false;
@@ -895,13 +1021,70 @@ namespace ClashKit
                 {
                     if (line.StartsWith(key + ":", StringComparison.Ordinal)) { skip = true; break; }
                 }
-                if (!skip) sb.AppendLine(line);
+                if (!skip) kept.Add(line);
             }
+
+            // 手动「不走代理的域名」：插到 rules: 最前面（mihomo 首个命中生效）
+            List<string> badLines;
+            List<string> direct = DirectRules.LoadRules(out badLines);
+            if (badLines.Count > 0) Log.Write("直连域名有 " + badLines.Count + " 行无法识别，已忽略");
+            bool injected;
+            List<string> finalLines = InjectDirectRules(kept, direct, out injected);
+            if (direct.Count > 0)
+                Log.Write("直连域名：" + (injected ? ("已注入 " + direct.Count + " 条到 rules 最前") : "未能注入（订阅的 rules 不是块状写法）"));
+
+            foreach (string line in finalLines) sb.AppendLine(line);
 
             Paths.Ensure();
             File.WriteAllText(Paths.RuntimeConfig, sb.ToString(), new UTF8Encoding(false));
             Log.Write("已生成运行配置（来源 " + source + " / " + Path.GetFileName(profile) + "）");
             return Paths.RuntimeConfig;
+        }
+
+        // 把我们自己的直连规则插到 rules: 的第一条之前。
+        // 兼容块状列表（缩进 0 / 2 / 4）与文件末尾没有 rules 的情况；流式 rules: [...] 不处理并返回 injected=false。
+        public static List<string> InjectDirectRules(List<string> lines, List<string> rules, out bool injected)
+        {
+            injected = false;
+            List<string> outp = new List<string>(lines.Count + (rules == null ? 0 : rules.Count) + 2);
+            if (rules == null || rules.Count == 0) { outp.AddRange(lines); return outp; }
+
+            int keyIdx = -1;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                if (lines[i].StartsWith("rules:", StringComparison.Ordinal)) { keyIdx = i; break; }
+            }
+
+            if (keyIdx < 0)
+            {
+                outp.AddRange(lines);
+                outp.Add("rules:");
+                foreach (string r in rules) outp.Add("- " + r);
+                injected = true;
+                return outp;
+            }
+
+            string rest = lines[keyIdx].Substring(6).Trim();
+            if (rest.Length > 0 && !rest.StartsWith("#"))
+            {
+                outp.AddRange(lines);   // 流式写法或不认识的内容，保持原样
+                return outp;
+            }
+
+            string indent = "";
+            for (int i = keyIdx + 1; i < lines.Count; i++)
+            {
+                string t = lines[i].TrimStart();
+                if (t.Length == 0 || t.StartsWith("#")) continue;
+                if (t.StartsWith("- ")) indent = lines[i].Substring(0, lines[i].Length - t.Length);
+                break;
+            }
+
+            for (int i = 0; i <= keyIdx; i++) outp.Add(lines[i]);
+            foreach (string r in rules) outp.Add(indent + "- " + r);
+            for (int i = keyIdx + 1; i < lines.Count; i++) outp.Add(lines[i]);
+            injected = true;
+            return outp;
         }
     }
 
@@ -1084,6 +1267,18 @@ namespace ClashKit
             object v;
             if (!d.TryGetValue(key, out v)) return null;
             return v as Dictionary<string, object>;
+        }
+
+        // 热重载配置文件（不重启内核）；失败返回 false，调用方退回停→启
+        public static bool ReloadConfig(string path)
+        {
+            try
+            {
+                string body = "{\"path\":" + Quote(path) + "}";
+                Request("PUT", "/configs", body, 4000);
+                return true;
+            }
+            catch { return false; }
         }
 
         private static string Quote(string s)
@@ -1525,7 +1720,6 @@ namespace ClashKit
         private readonly Button _btnPower;
         private readonly Button _btnProxy;
         private readonly ComboBox _cmbMode;
-        private readonly CheckBox _chkAuto;
 
         private readonly ComboBox _cmbGroup;
         private readonly Panel _nodeList;
@@ -1557,7 +1751,6 @@ namespace ClashKit
         private DateTime _lastSample = DateTime.MinValue;
         private bool _refreshingNodes;
         private bool _updatingMode;
-        private bool _updatingAuto;
         private bool _testing;
         private int _lastLogLines = -1;
 
@@ -1671,15 +1864,10 @@ namespace ClashKit
             btnUpdate.FlatAppearance.BorderColor = Line;
             cardCtl.Controls.Add(btnUpdate);
 
-            _chkAuto = new CheckBox();
-            _chkAuto.Text = "启动时检查订阅更新（默认关闭）";
-            _chkAuto.Location = new Point(18, 228);
-            _chkAuto.Size = new Size(294, 22);
-            _chkAuto.ForeColor = TextSub;
-            _chkAuto.FlatStyle = FlatStyle.System;
-            _chkAuto.Checked = Settings.GetInt("CheckUpdateOnStart", 0) == 1;
-            _chkAuto.CheckedChanged += delegate { ToggleAutoUpdate(); };
-            cardCtl.Controls.Add(_chkAuto);
+            Button btnDirect = MakeButton("不走代理的域名…", 18, 226, 294, 30, Color.FromArgb(244, 246, 249), TextMain, delegate { OpenDirectDomains(); });
+            btnDirect.FlatAppearance.BorderSize = 1;
+            btnDirect.FlatAppearance.BorderColor = Line;
+            cardCtl.Controls.Add(btnDirect);
             Controls.Add(cardCtl);
 
             // ---------- 右侧节点卡 ----------
@@ -1904,6 +2092,13 @@ namespace ClashKit
                 f.ShowDialog(this);
             }
         }
+        private void OpenDirectDomains()
+        {
+            using (DirectDomainsForm f = new DirectDomainsForm(_ctx))
+            {
+                f.ShowDialog(this);
+            }
+        }
 
         public void ResetGroups()
         {
@@ -1976,30 +2171,9 @@ namespace ClashKit
                 _lblNodeHint.Text = "当前：-";
             }
 
-            bool autoOn = Settings.GetInt("CheckUpdateOnStart", 0) == 1;
-            if (_chkAuto.Checked != autoOn)
-            {
-                _updatingAuto = true;
-                try { _chkAuto.Checked = autoOn; }
-                finally { _updatingAuto = false; }
-            }
+
         }
 
-        private void ToggleAutoUpdate()
-        {
-            if (_updatingAuto) return;
-            if (_chkAuto.Checked)
-            {
-                Settings.Set("CheckUpdateOnStart", "1");
-                if (Settings.GetInt("UpdateHours", 24) <= 0) Settings.Set("UpdateHours", "24");
-                Log.Write("已开启：启动时检查订阅更新");
-            }
-            else
-            {
-                Settings.Set("CheckUpdateOnStart", "0");
-                Log.Write("已关闭：启动时不再检查订阅更新");
-            }
-        }
 
         private void RefreshTraffic()
         {
@@ -2443,12 +2617,13 @@ namespace ClashKit
         private readonly Label _lblStatus;
         private readonly Button _btnImport;
         private readonly ListBox _lst;
+        private readonly CheckBox _chkAuto;
 
         public ImportForm(KitContext ctx)
         {
             _ctx = ctx;
             Text = "导入订阅";
-            ClientSize = new Size(620, 566);
+            ClientSize = new Size(620, 604);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -2592,7 +2767,16 @@ namespace ClashKit
             btnClose.Click += delegate { Close(); };
             Controls.Add(btnClose);
 
-            _lblStatus = Lbl("", 22, 512, 576, 48, TextSub);
+                        _chkAuto = new CheckBox();
+            _chkAuto.Text = "启动时检查订阅更新（默认关闭）";
+            _chkAuto.Location = new Point(22, 512);
+            _chkAuto.Size = new Size(400, 22);
+            _chkAuto.ForeColor = TextSub;
+            _chkAuto.FlatStyle = FlatStyle.System;
+            _chkAuto.Checked = Settings.GetInt("CheckUpdateOnStart", 0) == 1;
+            _chkAuto.CheckedChanged += delegate { ToggleAutoUpdate(); };
+            Controls.Add(_chkAuto);
+            _lblStatus = Lbl("", 22, 544, 576, 50, TextSub);
             _lblStatus.Font = new Font("Microsoft YaHei UI", 8.5f);
             Controls.Add(_lblStatus);
 
@@ -2754,8 +2938,22 @@ namespace ClashKit
             }
         }
 
-        private void RefreshList()
+        private void ToggleAutoUpdate()
         {
+            if (_chkAuto.Checked)
+            {
+                Settings.Set("CheckUpdateOnStart", "1");
+                if (Settings.GetInt("UpdateHours", 24) <= 0) Settings.Set("UpdateHours", "24");
+                Log.Write("已开启：启动时检查订阅更新");
+            }
+            else
+            {
+                Settings.Set("CheckUpdateOnStart", "0");
+                Log.Write("已关闭：启动时不再检查订阅更新");
+            }
+        }
+
+        private void RefreshList()        {
             _lst.Items.Clear();
             string active = ProfileStore.ActiveName();
             foreach (KeyValuePair<string, DateTime> kv in ProfileStore.List())
@@ -2889,6 +3087,182 @@ namespace ClashKit
         }
     }
 
+    // ================================================================== 不走代理的域名
+
+    internal class DirectDomainsForm : Form
+    {
+        private static readonly Color Accent = Color.FromArgb(46, 160, 67);
+        private static readonly Color TextMain = Color.FromArgb(33, 37, 41);
+        private static readonly Color TextSub = Color.FromArgb(110, 118, 129);
+        private static readonly Color Line = Color.FromArgb(226, 230, 235);
+        private static readonly Color Danger = Color.FromArgb(203, 68, 74);
+
+        private readonly KitContext _ctx;
+        private readonly TextBox _txt;
+        private readonly Label _lblStatus;
+
+        public DirectDomainsForm(KitContext ctx)
+        {
+            _ctx = ctx;
+            Text = "不走代理的域名";
+            ClientSize = new Size(560, 560);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            BackColor = Color.FromArgb(246, 247, 249);
+            Font = new Font("Microsoft YaHei UI", 9f);
+            Icon = KitContext.MakeIcon();
+
+            Panel header = new Panel();
+            header.Location = new Point(0, 0);
+            header.Size = new Size(560, 76);
+            header.BackColor = Color.White;
+            header.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (SolidBrush b = new SolidBrush(Accent)) e.Graphics.FillRectangle(b, 0, 0, 560, 3);
+                using (Pen p = new Pen(Line)) e.Graphics.DrawLine(p, 0, 75, 560, 75);
+            };
+            Controls.Add(header);
+
+            Label title = new Label();
+            title.Text = "不走代理的域名";
+            title.Font = new Font("Microsoft YaHei UI", 15f, FontStyle.Bold);
+            title.ForeColor = TextMain;
+            title.BackColor = Color.Transparent;
+            title.Location = new Point(22, 14);
+            title.Size = new Size(320, 30);
+            header.Controls.Add(title);
+
+            Label sub = new Label();
+            sub.Text = "这些域名直接连接，不经过代理节点 · 只在「规则」模式生效";
+            sub.Font = new Font("Microsoft YaHei UI", 8.5f);
+            sub.ForeColor = TextSub;
+            sub.BackColor = Color.Transparent;
+            sub.Location = new Point(24, 46);
+            sub.Size = new Size(520, 20);
+            header.Controls.Add(sub);
+
+            Label hint = new Label();
+            hint.Text = "每行一条：example.com（含子域）· =a.com（精确）· *.a.com（通配）· keyword（模糊）· 1.2.3.4/24（IP 段）\r\n" +
+                        "# 开头是注释；保存后立即重新生成配置并热重载内核";
+            hint.Font = new Font("Microsoft YaHei UI", 8.5f);
+            hint.ForeColor = TextSub;
+            hint.Location = new Point(22, 88);
+            hint.Size = new Size(516, 48);
+            Controls.Add(hint);
+
+            _txt = new TextBox();
+            _txt.Location = new Point(22, 140);
+            _txt.Size = new Size(516, 294);
+            _txt.Multiline = true;
+            _txt.ScrollBars = ScrollBars.Vertical;
+            _txt.AcceptsReturn = true;
+            _txt.Font = new Font("Consolas", 9.5f);
+            _txt.BorderStyle = BorderStyle.FixedSingle;
+            try
+            {
+                if (File.Exists(DirectRules.FilePath))
+                    _txt.Text = File.ReadAllText(DirectRules.FilePath, Encoding.UTF8).Replace("\r\n", "\n");
+            }
+            catch { }
+            Controls.Add(_txt);
+
+            _lblStatus = new Label();
+            _lblStatus.Location = new Point(22, 444);
+            _lblStatus.Size = new Size(516, 52);
+            _lblStatus.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _lblStatus.ForeColor = TextSub;
+            Controls.Add(_lblStatus);
+
+            Button btnSave = new Button();
+            btnSave.Text = "保存并应用";
+            btnSave.Location = new Point(22, 504);
+            btnSave.Size = new Size(200, 38);
+            btnSave.FlatStyle = FlatStyle.Flat;
+            btnSave.FlatAppearance.BorderSize = 0;
+            btnSave.BackColor = Accent;
+            btnSave.ForeColor = Color.White;
+            btnSave.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            btnSave.Cursor = Cursors.Hand;
+            btnSave.UseVisualStyleBackColor = false;
+            btnSave.FlatAppearance.MouseOverBackColor = ControlPaint.Light(Accent, 0.16f);
+            btnSave.Region = new Region(MainForm.RoundPath(new Rectangle(0, 0, 200, 38), 9));
+            btnSave.Click += delegate { Save(); };
+            Controls.Add(btnSave);
+
+            Button btnCancel = new Button();
+            btnCancel.Text = "取消";
+            btnCancel.Location = new Point(338, 504);
+            btnCancel.Size = new Size(200, 38);
+            btnCancel.FlatStyle = FlatStyle.Flat;
+            btnCancel.FlatAppearance.BorderSize = 1;
+            btnCancel.FlatAppearance.BorderColor = Line;
+            btnCancel.BackColor = Color.White;
+            btnCancel.ForeColor = TextMain;
+            btnCancel.Cursor = Cursors.Hand;
+            btnCancel.UseVisualStyleBackColor = false;
+            btnCancel.FlatAppearance.MouseOverBackColor = ControlPaint.Light(Color.White, 0.5f);
+            btnCancel.Region = new Region(MainForm.RoundPath(new Rectangle(0, 0, 200, 38), 9));
+            btnCancel.Click += delegate { Close(); };
+            Controls.Add(btnCancel);
+        }
+
+        // 打开时不让文本框自动全选（否则用户一进来按键盘就覆盖了原列表）
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            ActiveControl = null;
+        }
+
+        internal void SetTextForShot(string s) { _txt.Text = s; }
+        internal void SetStatusForShot(string s, bool ok)
+        {
+            _lblStatus.ForeColor = ok ? Accent : Danger;
+            _lblStatus.Text = s;
+        }
+
+        private void Save()
+        {
+            string err = DirectRules.Save(_txt.Text);
+            if (err != null)
+            {
+                _lblStatus.ForeColor = Danger;
+                _lblStatus.Text = err;
+                return;
+            }
+
+            try { ConfigBuilder.Build(_ctx.Core.ProxyPort, _ctx.Core.ApiPort); }
+            catch (Exception ex)
+            {
+                _lblStatus.ForeColor = Danger;
+                _lblStatus.Text = "生成配置失败：" + ex.Message;
+                return;
+            }
+
+            if (_ctx.Core.Running)
+            {
+                if (ClashApi.ReloadConfig(Paths.RuntimeConfig))
+                {
+                    Log.Write("直连域名已应用（热重载）");
+                    _lblStatus.ForeColor = Accent;
+                    _lblStatus.Text = "已保存并应用，连接不会中断。";
+                }
+                else
+                {
+                    _ctx.ReloadProfile();
+                    _lblStatus.ForeColor = Accent;
+                    _lblStatus.Text = "已保存并应用（内核已重启）。";
+                }
+            }
+            else
+            {
+                _lblStatus.ForeColor = Accent;
+                _lblStatus.Text = "已保存，下次启动代理时生效。";
+            }
+        }
+    }
+
     // ================================================================== 关闭确认
 
     internal enum CloseChoice { Tray, Exit }
@@ -3015,6 +3389,9 @@ namespace ClashKit
             menu.Items.Add(new ToolStripMenuItem("导入订阅…", null, delegate
             {
                 using (ImportForm f = new ImportForm(this)) f.ShowDialog();
+            }));            menu.Items.Add(new ToolStripMenuItem("不走代理的域名…", null, delegate
+            {
+                using (DirectDomainsForm f = new DirectDomainsForm(this)) f.ShowDialog();
             }));
             menu.Items.Add(new ToolStripMenuItem("打开日志目录", null, delegate
             {
@@ -3481,6 +3858,18 @@ namespace ClashKit
                 check("端口已释放", !CoreRunner.WaitPort(core.ProxyPort, 800));
             }
 
+            // ---- 直连域名 ----
+            check("直连域名解析：后缀/关键字/精确",
+                DirectRules.ToRule("example.com") == "DOMAIN-SUFFIX,example.com,DIRECT" &&
+                DirectRules.ToRule("foo") == "DOMAIN-KEYWORD,foo,DIRECT" &&
+                DirectRules.ToRule("=api.example.com") == "DOMAIN,api.example.com,DIRECT");
+            check("直连域名解析：拒绝非法输入", DirectRules.ToRule("bad,hack") == null);
+            bool directInjOk;
+            List<string> fakeRules = new List<string>();
+            fakeRules.Add("rules:");
+            fakeRules.Add("- MATCH,DIRECT");
+            List<string> directInjected = ConfigBuilder.InjectDirectRules(fakeRules, new List<string> { "DOMAIN-SUFFIX,example.com,DIRECT" }, out directInjOk);
+            check("直连规则注入 rules 最前", directInjOk && directInjected.Count == 3 && directInjected[1] == "- DOMAIN-SUFFIX,example.com,DIRECT");
             r.AppendLine("结果: " + ok + " passed, " + fail + " failed");
             File.WriteAllText(Paths.SelfTestLog, r.ToString(), Encoding.UTF8);
             Environment.Exit(fail == 0 ? 0 : 1);
@@ -3688,6 +4077,44 @@ namespace ClashKit
                         return;
                     }
 
+                    // 只渲染「不走代理的域名」对话框：--screenshot <png> direct
+                    if (args.Length >= 3 && args[2] == "direct")
+                    {
+                        string shotPath = args[1];
+                        DirectDomainsForm dlg = new DirectDomainsForm(null);
+                        dlg.SetTextForShot("# 我的直连域名\r\nexample.com\r\n*.cdn.example.com\r\n=hq.example.com\r\nkeyword\r\n1.2.3.4/24\r\n");
+                        dlg.SetStatusForShot("已保存并应用，连接不会中断。", true);
+                        dlg.Shown += delegate
+                        {
+                            DateTime t0 = DateTime.Now;
+                            System.Windows.Forms.Timer tm = new System.Windows.Forms.Timer();
+                            tm.Interval = 700;
+                            tm.Tick += delegate
+                            {
+                                if ((DateTime.Now - t0).TotalMilliseconds < 1100) return;
+                                tm.Stop();
+                                try
+                                {
+                                    dlg.TopMost = true;
+                                    dlg.Activate();
+                                    dlg.ActiveControl = null;   // 截图时不要全选文本
+                                    Application.DoEvents();
+                                    Thread.Sleep(300);
+                                    SaveShot(dlg, shotPath);
+                                    Log.Write("截图已保存 " + shotPath);
+                                }
+                                catch (Exception ex)
+                                {
+                                    try { File.WriteAllText(shotPath + ".err.txt", ex.ToString()); } catch { }
+                                }
+                                dlg.Close();
+                            };
+                            tm.Start();
+                        };
+                        Application.Run(dlg);
+                        Environment.Exit(0);
+                        return;
+                    }
                     // 只渲染「导入订阅」对话框：--screenshot <png> import
                     if (args.Length >= 3 && args[2] == "import")
                     {

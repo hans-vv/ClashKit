@@ -1,4 +1,4 @@
-# ClashKit 设计说明
+﻿# ClashKit 设计说明
 
 本文记录 v1.0.0 的架构、关键流程、设计取舍，以及支撑这些取舍的实测证据。
 
@@ -268,8 +268,32 @@ secret: ""
 
 看门狗只杀自己记录的内核 PID，并校验进程名含 `clash`/`mihomo`，不会误伤 CFW。
 
----
+### 4.7 自定义直连域名（不走代理）
 
+用户在主界面「不走代理的域名…」里每行写一条，存到 `direct-domains.txt`。`ConfigBuilder.Build()`
+每次生成 `runtime.yaml` 时都把它解析成规则，**插到 `rules:` 的第一条之前**——mihomo 规则是首个命中生效，
+否则永远轮不到（订阅自带 1000+ 条规则）。
+
+| 输入 | 生成的规则 | 语义 |
+|---|---|---|
+| `example.com` | `DOMAIN-SUFFIX,example.com,DIRECT` | 自身 + 所有子域 |
+| `*.example.com` | 同上 | 通配写法（等价） |
+| `=api.example.com` | `DOMAIN,api.example.com,DIRECT` | 只精确匹配 |
+| `keyword`（不含点） | `DOMAIN-KEYWORD,keyword,DIRECT` | 模糊匹配 |
+| `1.2.3.4` / `1.2.3.4/24` | `IP-CIDR,...,DIRECT` | 按 IP / 网段 |
+
+实现要点：
+
+- 解析与校验在 `DirectRules`：只接受 `[a-z0-9._-]`，拒绝逗号/空格/控制字符，避免把非法规则写进配置；
+  非法行在保存前就被拒绝并报出行号；上限 500 条
+- 注入在 `ConfigBuilder.InjectDirectRules()`：兼容块状 `rules:`（缩进 0/2/4）与完全没有 `rules:` 的文件；
+  订阅若用流式 `rules: [...]` 则不注入并记日志（保持原配置，不破坏启动）
+- 保存后重新 `Build()` 生成配置：内核在跑时先 `PUT /configs {"path": ...}` **热重载**（不断线），
+  失败才退回 `ReloadProfile()`（停→启，约 1 秒）
+- 只在「规则」模式生效：选「全局」时 mihomo 忽略 rules；选「直连」时本来就全部直连
+- 按 IP 发起且未带域名的连接无法命中域名规则，这类要用 IP-CIDR
+
+---
 ## 5. 关键设计决策
 
 | 决策 | 备选 | 选择理由 | 代价 |
