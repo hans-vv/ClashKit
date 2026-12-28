@@ -2,6 +2,14 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- **未安装 Clash for Windows 的机器上点「启动代理」报「目录名称无效」**：内核进程的工作目录误用了
+  `~/.config/clash`，该目录不存在时 `Process.Start` 直接失败。现在改用与 `-d` 一致、启动前已确保存在的
+  ClashKit 内核目录，不再依赖 CFW 的目录。
+
 ## [1.3.0] - 2026-12-15
 
 ### 新增

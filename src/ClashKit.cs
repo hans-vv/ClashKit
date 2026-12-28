@@ -1545,19 +1545,26 @@ namespace ClashKit
 
             Paths.Ensure();
             EnsureCoreHome();
+            string coreHome = CoreHome;
+            if (!Directory.Exists(coreHome))
+            {
+                throw new Exception("无法创建内核工作目录：" + coreHome);
+            }
             CoreLogBuffer.Clear();
             try { if (File.Exists(Paths.CoreLog)) File.Delete(Paths.CoreLog); } catch { }
 
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = exe;
-            psi.Arguments = "-d \"" + CoreHome + "\" -f \"" + cfg + "\"";
+            psi.Arguments = "-d \"" + coreHome + "\" -f \"" + cfg + "\"";
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
             psi.StandardOutputEncoding = Encoding.UTF8;
             psi.StandardErrorEncoding = Encoding.UTF8;
-            psi.WorkingDirectory = Paths.ClashHome;
+            // 工作目录不能依赖 Clash for Windows 的 ~/.config/clash：没装过 CFW 的机器上该目录不存在，
+            // Process.Start 会直接报「目录名称无效」。用与 -d 一致的、刚刚确保存在的内核目录。
+            psi.WorkingDirectory = coreHome;
 
             Process p = new Process();
             p.StartInfo = psi;
