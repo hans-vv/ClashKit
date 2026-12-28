@@ -1,0 +1,14 @@
+scripts/release.ps1
+  h_e6b5cde64863fb 99-112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.21",
+  "base_commit_sha": "dfbf5f58667b55ac5ed492a3e41806ac5f8e9ace",
+  "prompts": {},
+  "humans": {
+    "h_e6b5cde64863fb": {
+      "author": "116374 <huangnanjie@wywk.cn>"
+    }
+  }
+}
