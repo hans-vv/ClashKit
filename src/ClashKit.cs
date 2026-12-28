@@ -1333,6 +1333,20 @@ namespace ClashKit
 
     // ================================================================== 内核进程
 
+    // 代理端口被其他程序监听时抛出：界面据此提示占用进程，并允许用户确认后关闭它。
+    internal class PortInUseException : Exception
+    {
+        public readonly int Port;
+        public readonly List<int> Pids;
+
+        public PortInUseException(int port, List<int> pids)
+            : base("端口 " + port + " 已被占用")
+        {
+            Port = port;
+            Pids = pids ?? new List<int>();
+        }
+    }
+
     internal class CoreRunner
     {
         public int ProxyPort;
@@ -1341,6 +1355,8 @@ namespace ClashKit
         private Process _proc;
         private readonly object _gate = new object();
         private bool _stopping;
+        private int _corePid;
+        private string _coreExe;
 
         public Action UnexpectedExit;
 
@@ -1536,7 +1552,22 @@ namespace ClashKit
         public void Start()
         {
             if (WaitPort(ProxyPort, 300))
-                throw new Exception("端口 " + ProxyPort + " 已被占用，请先退出 Clash for Windows（或在 settings.ini 改 ProxyPort）");
+                throw new PortInUseException(ProxyPort, FindPortOwners(ProxyPort));
+
+            // Windows 可能把整段端口留给 Hyper-V / WSL：没人监听，但内核绑定会 AccessDenied。
+            // 拉起内核前先验证能否绑定，能避开就自动改用相邻端口，避免界面空等超时。
+            string bindError;
+            if (!CanBindPort(ProxyPort, out bindError))
+            {
+                int preferredPort = ProxyPort;
+                int fallbackPort = FindBindablePort(preferredPort + 1, 200);
+                if (fallbackPort <= 0)
+                {
+                    throw new Exception("端口 " + preferredPort + " 无法绑定（" + bindError + "），相邻端口也不可用；请在 settings.ini 改 ProxyPort");
+                }
+                ProxyPort = fallbackPort;
+                Log.Write("代理端口 " + preferredPort + " 无法绑定（" + bindError + "），自动改用 " + fallbackPort);
+            }
 
             string exe = FindCoreExe();
             if (exe == null) throw new Exception("找不到 clash-win64.exe，请放到 " + Paths.BaseDir + " 或在 settings.ini 指定 CorePath");
@@ -1589,6 +1620,11 @@ namespace ClashKit
             p.Start();
             p.BeginOutputReadLine();
             p.BeginErrorReadLine();
+            lock (_gate)
+            {
+                _corePid = p.Id;
+                _coreExe = exe;
+            }
 
             try { File.WriteAllText(Paths.CorePid, p.Id.ToString()); } catch { }
             Log.Write("clash 内核已启动，PID=" + p.Id);
@@ -1633,17 +1669,111 @@ namespace ClashKit
             try { File.AppendAllText(Paths.CoreLog, line + Environment.NewLine, Encoding.UTF8); } catch { }
         }
 
+        // 解析 netstat 的一个地址列（如 127.0.0.1:7890 / [::]:7890），返回端口号。
+        private static int EndpointPort(string endpoint)
+        {
+            int i = endpoint.LastIndexOf(':');
+            int port;
+            if (i < 0 || !int.TryParse(endpoint.Substring(i + 1), out port))
+            {
+                return -1;
+            }
+            return port;
+        }
+
+        // 找出正在监听指定 TCP 端口的进程 PID；对端端口为 0 用于只保留 LISTENING 行。
+        public static List<int> FindPortOwners(int port)
+        {
+            List<int> pids = new List<int>();
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo("netstat.exe", "-ano");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                using (Process p = Process.Start(psi))
+                {
+                    string output = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(3000);
+                    foreach (string raw in output.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        string[] cols = raw.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (cols.Length < 5) continue;
+                        if (!string.Equals(cols[0], "TCP", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (EndpointPort(cols[1]) != port) continue;
+                        if (EndpointPort(cols[2]) != 0) continue;
+                        int pid;
+                        if (!int.TryParse(cols[cols.Length - 1], out pid)) continue;
+                        if (pid > 0 && !pids.Contains(pid)) pids.Add(pid);
+                    }
+                }
+            }
+            catch { }
+            return pids;
+        }
+
+        // 判断本机回环端口当前能否绑定；用于提前发现被系统保留的端口。
+        private static bool CanBindPort(int port, out string error)
+        {
+            error = "";
+            TcpListener listener = null;
+            try
+            {
+                listener = new TcpListener(IPAddress.Loopback, port);
+                listener.Start();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (listener != null)
+                {
+                    try { listener.Stop(); } catch { }
+                }
+            }
+        }
+
+        // 从 startPort 起向后找第一个能绑定的端口；找不到返回 0。
+        private static int FindBindablePort(int startPort, int maxTries)
+        {
+            int end = Math.Min(65535, startPort + maxTries - 1);
+            for (int p = startPort; p <= end; p++)
+            {
+                string ignored;
+                if (CanBindPort(p, out ignored))
+                {
+                    return p;
+                }
+            }
+            return 0;
+        }
+
+        // 在 timeoutMs 内等待本机端口开始监听；按真实耗时计时，避免慢连接把超时拖长。
         public static bool WaitPort(int port, int timeoutMs)
         {
-            int waited = 0;
-            while (waited < timeoutMs)
+            Stopwatch clock = Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < timeoutMs)
             {
                 try
                 {
                     using (TcpClient c = new TcpClient())
                     {
                         IAsyncResult ar = c.BeginConnect("127.0.0.1", port, null, null);
-                        if (ar.AsyncWaitHandle.WaitOne(300))
+                        int remaining = timeoutMs - (int)clock.ElapsedMilliseconds;
+                        if (remaining < 1)
+                        {
+                            remaining = 1;
+                        }
+                        if (remaining > 300)
+                        {
+                            remaining = 300;
+                        }
+                        if (ar.AsyncWaitHandle.WaitOne(remaining))
                         {
                             c.EndConnect(ar);
                             return true;
@@ -1651,8 +1781,11 @@ namespace ClashKit
                     }
                 }
                 catch { }
+                if (clock.ElapsedMilliseconds >= timeoutMs)
+                {
+                    break;
+                }
                 Thread.Sleep(120);
-                waited += 120;
             }
             return false;
         }
@@ -1660,7 +1793,16 @@ namespace ClashKit
         public void Stop()
         {
             Process p;
-            lock (_gate) { p = _proc; _proc = null; _stopping = true; }
+            int trackedPid;
+            string trackedExe;
+            lock (_gate)
+            {
+                p = _proc;
+                _proc = null;
+                _stopping = true;
+                trackedPid = _corePid;
+                trackedExe = _coreExe;
+            }
             try
             {
                 if (p != null && !p.HasExited)
@@ -1672,7 +1814,132 @@ namespace ClashKit
             catch { }
             lock (_gate) { _stopping = false; }
             try { if (File.Exists(Paths.CorePid)) File.Delete(Paths.CorePid); } catch { }
+
+            // 停内核后再确认它占用的代理端口真的释放了；杀不掉的遗留内核进程按 PID/路径补刀。
+            if (trackedPid > 0)
+            {
+                int killed = KillOwnedPortOwners(ProxyPort, trackedPid, trackedExe);
+                if (WaitPort(ProxyPort, 300))
+                {
+                    List<int> left = FindPortOwners(ProxyPort);
+                    Log.Write("停止内核后端口 " + ProxyPort + " 仍被占用" +
+                        (left.Count > 0 ? "（PID=" + JoinPids(left) + "）" : "") +
+                        "，占用者不是本次启动的内核，未自动关闭");
+                }
+                else
+                {
+                    lock (_gate) { _corePid = 0; }
+                    if (killed > 0)
+                    {
+                        Log.Write("已清理仍占用端口 " + ProxyPort + " 的遗留内核进程 " + killed + " 个");
+                    }
+                }
+            }
             Log.Write("clash 内核已停止");
+        }
+
+        // 退出时的兜底：如果代理端口仍被本安装目录的内核占用（包括上次异常退出遗留的），结束它。
+        public void ReleasePortOnExit()
+        {
+            if (!WaitPort(ProxyPort, 300))
+            {
+                return;
+            }
+            string exe = _coreExe;
+            if (string.IsNullOrEmpty(exe))
+            {
+                try { exe = FindCoreExe(); } catch { }
+            }
+            int killed = KillOwnedPortOwners(ProxyPort, 0, exe);
+            if (WaitPort(ProxyPort, 300))
+            {
+                List<int> left = FindPortOwners(ProxyPort);
+                Log.Write("退出时端口 " + ProxyPort + " 仍被其他程序占用" +
+                    (left.Count > 0 ? "（PID=" + JoinPids(left) + "）" : "") + "，未自动关闭");
+            }
+            else if (killed > 0)
+            {
+                Log.Write("退出清理：端口 " + ProxyPort + " 已释放");
+            }
+        }
+
+        // 只结束本次启动的内核（同 PID 或同一可执行文件）仍占用的端口；其他程序不碰。
+        private static int KillOwnedPortOwners(int port, int ownedPid, string ownedExe)
+        {
+            if (!WaitPort(port, 300))
+            {
+                return 0;
+            }
+            int killed = 0;
+            int selfPid = Process.GetCurrentProcess().Id;
+            foreach (int ownerPid in FindPortOwners(port))
+            {
+                if (ownerPid <= 4 || ownerPid == selfPid)
+                {
+                    continue;
+                }
+                Process owner = null;
+                try
+                {
+                    owner = Process.GetProcessById(ownerPid);
+                    bool isOwned = ownerPid == ownedPid;
+                    if (!isOwned && !string.IsNullOrEmpty(ownedExe))
+                    {
+                        try
+                        {
+                            isOwned = string.Equals(
+                                Path.GetFullPath(owner.MainModule.FileName),
+                                Path.GetFullPath(ownedExe),
+                                StringComparison.OrdinalIgnoreCase);
+                        }
+                        catch { }
+                    }
+                    if (!isOwned)
+                    {
+                        continue;
+                    }
+                    string ownerName = owner.ProcessName;
+                    owner.Kill();
+                    if (!owner.WaitForExit(2000))
+                    {
+                        Log.Write("端口清理：结束进程 " + ownerName + "（PID=" + ownerPid + "）超时");
+                        continue;
+                    }
+                    killed++;
+                    Log.Write("端口清理：已结束仍占用端口 " + port + " 的内核进程 " + ownerName + "（PID=" + ownerPid + "）");
+                }
+                catch (ArgumentException)
+                {
+                    // 进程已经自行退出，交给后面的端口检查判断。
+                }
+                catch (Exception ex)
+                {
+                    Log.Write("端口清理：结束 PID " + ownerPid + " 失败：" + ex.Message);
+                }
+                finally
+                {
+                    if (owner != null)
+                    {
+                        try { owner.Dispose(); } catch { }
+                    }
+                }
+            }
+            return killed;
+        }
+
+        // 把 PID 列表拼成日志里的逗号分隔字符串。
+        private static string JoinPids(List<int> pids)
+        {
+            StringBuilder sb = new StringBuilder();
+            foreach (int pid in pids)
+            {
+                if (sb.Length > 0)
+                {
+                    sb.Append(",");
+                }
+                sb.Append(pid);
+            }
+            return sb.ToString();
         }
     }
 
@@ -1696,6 +1963,7 @@ namespace ClashKit
             Log.Write("看门狗清理完成，退出");
         }
 
+        // 结束 core.pid 记录的遗留内核；mihomo 也要识别，避免父进程被强杀后端口被占着。
         private static void KillOrphanCore()
         {
             try
@@ -1703,14 +1971,43 @@ namespace ClashKit
                 if (!File.Exists(Paths.CorePid)) return;
                 int pid;
                 if (!int.TryParse(File.ReadAllText(Paths.CorePid).Trim(), out pid)) return;
-                Process p = Process.GetProcessById(pid);
-                if (p.ProcessName.IndexOf("clash", StringComparison.OrdinalIgnoreCase) < 0) return;
-                p.Kill();
-                p.WaitForExit(2000);
-                Log.Write("看门狗已结束遗留内核 PID=" + pid);
-                try { File.Delete(Paths.CorePid); } catch { }
+                Process p;
+                try
+                {
+                    p = Process.GetProcessById(pid);
+                }
+                catch (ArgumentException)
+                {
+                    // 进程已不存在，清掉过期的 PID 文件即可。
+                    try { File.Delete(Paths.CorePid); } catch { }
+                    return;
+                }
+                try
+                {
+                    string name = p.ProcessName;
+                    if (name.IndexOf("clash", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        name.IndexOf("mihomo", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        Log.Write("看门狗：PID=" + pid + " 不是内核进程（" + name + "），跳过");
+                        return;
+                    }
+                    if (!p.HasExited)
+                    {
+                        p.Kill();
+                        p.WaitForExit(3000);
+                    }
+                    Log.Write("看门狗已结束遗留内核 PID=" + pid);
+                    try { File.Delete(Paths.CorePid); } catch { }
+                }
+                finally
+                {
+                    try { p.Dispose(); } catch { }
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Log.Write("看门狗结束遗留内核失败：" + ex.Message);
+            }
         }
     }
 
@@ -3364,6 +3661,119 @@ namespace ClashKit
         }
     }
 
+    // ================================================================== 端口占用
+
+    // 端口被其他程序监听时的提示框：说明是谁占着，并让用户确认是否关闭它后重试。
+    internal class PortConflictForm : Form
+    {
+        private static readonly Color TextMain = Color.FromArgb(33, 37, 41);
+        private static readonly Color TextSub = Color.FromArgb(110, 118, 129);
+        private static readonly Color Line = Color.FromArgb(226, 230, 235);
+        private static readonly Color Danger = Color.FromArgb(203, 68, 74);
+
+        public PortConflictForm(int port, List<int> pids)
+        {
+            if (pids == null) pids = new List<int>();
+
+            Text = "端口被占用";
+            ClientSize = new Size(470, 236);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            BackColor = Color.White;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            try { Icon = KitContext.MakeIcon(); } catch { }
+
+            Label title = new Label();
+            title.Text = "端口 " + port + " 已被占用";
+            title.Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold);
+            title.ForeColor = TextMain;
+            title.Location = new Point(22, 18);
+            title.Size = new Size(426, 28);
+            Controls.Add(title);
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("启动代理需要使用本机端口 " + port + "，但它目前被下面的程序监听：");
+            sb.AppendLine();
+            if (pids.Count == 0)
+            {
+                sb.AppendLine("    未能识别占用程序（可能以管理员身份运行）");
+                sb.AppendLine();
+                sb.AppendLine("请先在任务管理器或资源监视器中关闭它，再重新启动代理。");
+            }
+            else
+            {
+                int shown = Math.Min(pids.Count, 3);
+                for (int i = 0; i < shown; i++)
+                {
+                    sb.AppendLine("    " + DescribePid(pids[i]));
+                }
+                if (pids.Count > shown)
+                {
+                    sb.AppendLine("    … 另有 " + (pids.Count - shown) + " 个进程");
+                }
+                sb.AppendLine();
+                sb.AppendLine("关闭它会中断该程序当前的网络连接。");
+                sb.AppendLine("是否关闭占用端口的程序并重新启动代理？");
+            }
+
+            Label msg = new Label();
+            msg.Text = sb.ToString().TrimEnd();
+            msg.ForeColor = TextSub;
+            msg.Location = new Point(24, 52);
+            msg.Size = new Size(422, 122);
+            Controls.Add(msg);
+
+            Button btnClose = MakeFlat("关闭占用程序并启动", 24, 180, 214, 38, Danger, Color.White, true);
+            btnClose.Enabled = pids.Count > 0;
+            btnClose.Click += delegate { DialogResult = DialogResult.OK; Close(); };
+            Controls.Add(btnClose);
+
+            Button btnCancel = MakeFlat("取消", 344, 180, 102, 38, Color.FromArgb(244, 246, 249), TextMain, false);
+            btnCancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            Controls.Add(btnCancel);
+
+            // 默认按钮放在“取消”上，避免回车误杀其他程序。
+            AcceptButton = btnCancel;
+            CancelButton = btnCancel;
+        }
+
+        // 把 PID 显示成“进程名（PID n）”，进程已退出或无权读取时退回只显示 PID。
+        private static string DescribePid(int pid)
+        {
+            try
+            {
+                using (Process p = Process.GetProcessById(pid))
+                {
+                    return p.ProcessName + "（PID " + pid + "）";
+                }
+            }
+            catch
+            {
+                return "PID " + pid;
+            }
+        }
+
+        private static Button MakeFlat(string text, int x, int y, int w, int h, Color bg, Color fg, bool solid)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.Location = new Point(x, y);
+            b.Size = new Size(w, h);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = solid ? 0 : 1;
+            b.FlatAppearance.BorderColor = Line;
+            b.BackColor = bg;
+            b.ForeColor = fg;
+            if (solid) b.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            b.Cursor = Cursors.Hand;
+            b.UseVisualStyleBackColor = false;
+            return b;
+        }
+    }
+
     // ================================================================== 上下文
 
     internal class KitContext : ApplicationContext
@@ -3611,23 +4021,108 @@ namespace ClashKit
         public void StartProxy()
         {
             if (Core.Running) return;
-            try
+            while (true)
             {
-                Core.Start();
-                if (!_skipSystemProxy) SystemProxy.Enable(Core.ProxyPort);
-            }
-            catch (Exception ex)
-            {
-                Log.Write("启动失败：" + ex.Message);
-                Core.Stop();
-                if (!_skipSystemProxy) SystemProxy.Disable();
-                if (!Program.BatchMode)
+                try
                 {
-                    MessageBox.Show("ClashKit 启动时出错了：\r\n\r\n" + ex.Message, "ClashKit",
-                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    Core.Start();
+                    if (!_skipSystemProxy) SystemProxy.Enable(Core.ProxyPort);
+                    break;
+                }
+                catch (PortInUseException pex)
+                {
+                    Log.Write("启动失败：" + pex.Message);
+                    Core.Stop();
+                    if (!_skipSystemProxy) SystemProxy.Disable();
+                    if (Program.BatchMode) break;
+
+                    bool closeOwners;
+                    using (PortConflictForm dlg = new PortConflictForm(pex.Port, pex.Pids))
+                    {
+                        closeOwners = dlg.ShowDialog(_form) == DialogResult.OK;
+                    }
+                    if (!closeOwners)
+                    {
+                        Log.Write("用户取消关闭占用端口 " + pex.Port + " 的程序");
+                        break;
+                    }
+
+                    string closeError;
+                    if (!ClosePortOwners(pex.Port, pex.Pids, out closeError))
+                    {
+                        Log.Write("关闭占用端口失败：" + closeError);
+                        MessageBox.Show("没能关闭占用端口的程序：\r\n\r\n" + closeError, "ClashKit",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        break;
+                    }
+                    // 占用进程已关闭且端口已释放，回到循环重新启动代理。
+                }
+                catch (Exception ex)
+                {
+                    Log.Write("启动失败：" + ex.Message);
+                    Core.Stop();
+                    if (!_skipSystemProxy) SystemProxy.Disable();
+                    if (!Program.BatchMode)
+                    {
+                        MessageBox.Show("ClashKit 启动时出错了：\r\n\r\n" + ex.Message, "ClashKit",
+                            MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    break;
                 }
             }
             Refresh();
+        }
+
+        // 结束占用端口的监听进程，并确认端口已经不再监听；失败时返回可展示的原因。
+        private static bool ClosePortOwners(int port, List<int> pids, out string error)
+        {
+            error = "";
+            if (pids == null || pids.Count == 0)
+            {
+                error = "没有识别到占用端口的进程，请在任务管理器里手动关闭后重试。";
+                return false;
+            }
+
+            int selfPid = Process.GetCurrentProcess().Id;
+            foreach (int pid in pids)
+            {
+                if (pid <= 4 || pid == selfPid)
+                {
+                    error = "PID " + pid + " 是系统进程或 ClashKit 自身，不能自动关闭。";
+                    return false;
+                }
+                try
+                {
+                    using (Process p = Process.GetProcessById(pid))
+                    {
+                        string name = p.ProcessName;
+                        Log.Write("结束占用端口的进程：" + name + "（PID=" + pid + "）");
+                        p.Kill();
+                        if (!p.WaitForExit(3000))
+                        {
+                            error = "结束进程 " + name + "（PID=" + pid + "）超时，请手动关闭后重试。";
+                            return false;
+                        }
+                        Log.Write("已结束占用端口的进程：" + name + "（PID=" + pid + "）");
+                    }
+                }
+                catch (ArgumentException)
+                {
+                    // 弹窗期间进程可能已自行退出，继续确认端口是否已释放。
+                }
+                catch (Exception ex)
+                {
+                    error = "结束 PID " + pid + " 失败：" + ex.Message;
+                    return false;
+                }
+            }
+
+            if (CoreRunner.WaitPort(port, 2000))
+            {
+                error = "占用程序已结束，但端口 " + port + " 仍在监听，请手动确认后重试。";
+                return false;
+            }
+            return true;
         }
 
         public void StopProxy()
@@ -3773,6 +4268,7 @@ namespace ClashKit
             if (_exiting) return;
             _exiting = true;
             try { Core.Stop(); } catch { }
+            try { Core.ReleasePortOnExit(); } catch { }
             // 截图/批处理模式（_skipSystemProxy）不碰系统代理，避免误关正在运行的实例
             if (!_skipSystemProxy) { try { SystemProxy.Disable(); } catch { } }
             try { _tray.Visible = false; _tray.Dispose(); } catch { }
