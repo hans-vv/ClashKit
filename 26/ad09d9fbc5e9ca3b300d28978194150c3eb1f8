@@ -1,0 +1,16 @@
+VERSION
+  h_e6b5cde64863fb 1
+docs/CHANGELOG.md
+  h_e6b5cde64863fb 5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.21",
+  "base_commit_sha": "26ad09d9fbc5e9ca3b300d28978194150c3eb1f8",
+  "prompts": {},
+  "humans": {
+    "h_e6b5cde64863fb": {
+      "author": "116374 <huangnanjie@wywk.cn>"
+    }
+  }
+}
