@@ -96,9 +96,20 @@ function Push-WithFallback([string]$ref) {
 }
 
 function Get-GitHubToken {
-    $fill = "protocol=https`nhost=github.com`n`n" | git credential fill 2>$null
-    $line = ($fill | Select-String '^password=').Line
-    if ($line) { return $line.Substring(9) }
+    # 不能把凭据输入走 PowerShell 管道或标准输入流：换行/编码会让 git credential fill 解析失败。
+    # 改用临时文件重定向喂给 git；文件里只有协议和主机，不含任何凭据。
+    $in = Join-Path $env:TEMP ('ck-cred-' + [guid]::NewGuid().ToString('N') + '.txt')
+    try {
+        [IO.File]::WriteAllText($in, "protocol=https`nhost=github.com`n`n",
+            (New-Object System.Text.UTF8Encoding($false)))
+        $fill = & cmd.exe /d /c "git credential fill < `"$in`"" 2>$null
+        $line = ($fill | Where-Object { $_ -like 'password=*' } | Select-Object -First 1)
+        if ($line) { return $line.Substring(9) }
+    }
+    catch { }
+    finally {
+        Remove-Item -LiteralPath $in -Force -ErrorAction SilentlyContinue
+    }
     return $null
 }
 
