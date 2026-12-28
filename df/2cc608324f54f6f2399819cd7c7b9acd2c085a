@@ -1,0 +1,18 @@
+docs/CHANGELOG.md
+  h_e6b5cde64863fb 5-17
+docs/DESIGN.md
+  h_e6b5cde64863fb 194-196,200,266,273-275,348-349
+src/ClashKit.cs
+  h_e6b5cde64863fb 1336-1349,1358-1359,1555-1570,1623-1627,1672-1756,1759-1760,1767-1776,1784-1787,1796-1805,1817-1837,1840-1943,1966,1974-2009,3664-3776,4024-4080,4082-4083,4085-4087,4089,4091-4116,4119-4125,4271
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.21",
+  "base_commit_sha": "df2cc608324f54f6f2399819cd7c7b9acd2c085a",
+  "prompts": {},
+  "humans": {
+    "h_e6b5cde64863fb": {
+      "author": "116374 <huangnanjie@wywk.cn>"
+    }
+  }
+}
