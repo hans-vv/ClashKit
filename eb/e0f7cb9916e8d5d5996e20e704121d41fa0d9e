@@ -1,0 +1,16 @@
+docs/CHANGELOG.md
+  h_e6b5cde64863fb 5-12
+src/ClashKit.cs
+  h_e6b5cde64863fb 1548-1552,1558,1565-1567
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.21",
+  "base_commit_sha": "ebe0f7cb9916e8d5d5996e20e704121d41fa0d9e",
+  "prompts": {},
+  "humans": {
+    "h_e6b5cde64863fb": {
+      "author": "116374 <huangnanjie@wywk.cn>"
+    }
+  }
+}
