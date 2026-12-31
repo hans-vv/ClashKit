@@ -40,10 +40,10 @@ Write-Host ("版本：{0}" -f $Version) -ForegroundColor Cyan
 
 # ---------------------------------------------------------------- 1. 主程序
 $appExe = Join-Path $build 'ClashKit.exe'
-if (-not (Test-Path $appExe)) {
-    Write-Host '未找到 build\ClashKit.exe，先编译主程序…' -ForegroundColor Yellow
-    & (Join-Path $PSScriptRoot 'build.ps1')
-}
+# 每次打包都重新编译，确保「关于」窗口里的版本和更新时间与当前 VERSION / 安装包一致
+Write-Host '编译主程序（写入当前版本与更新时间）…' -ForegroundColor Cyan
+& (Join-Path $PSScriptRoot 'build.ps1')
+if ($LASTEXITCODE -ne 0) { throw '主程序编译失败' }
 
 # ---------------------------------------------------------------- 2. 内核与 geo
 $vendor = Join-Path $root 'vendor'

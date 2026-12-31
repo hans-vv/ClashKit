@@ -18,14 +18,15 @@
 # 输出 build\ClashKit.exe
 ```
 
-等价命令：
+等价命令（`build\AppInfo.g.cs` 由 `build.ps1` 读取 `VERSION` 和当前构建时间生成，供「关于」窗口使用；
+手动调用 `csc` 前需先生成该文件，或直接运行 `build.ps1`）：
 
 ```powershell
 csc /target:winexe /out:build\ClashKit.exe /optimize+ /win32icon:src\app.ico `
     /reference:System.dll /reference:System.Core.dll `
     /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
     /reference:System.Web.Extensions.dll `
-    src\ClashKit.cs
+    src\ClashKit.cs build\AppInfo.g.cs
 ```
 
 > `System.Web.Extensions.dll` 用于 JSON 解析（`JavaScriptSerializer`），处理内核 API 的响应。
@@ -47,7 +48,8 @@ GEOSITE 规则需要 `geosite.dat`，GEOIP 需要 `Country.mmdb` / `geoip.dat` �
 # 输出 dist\ClashKit-Setup-1.0.0.exe（以及 dist\ClashKit-Portable-1.0.0.zip）
 ```
 
-流程：编译卸载器 → 组装 `payload`（主程序 + 内核 + geodata + 卸载器）→ 压成 zip →
+流程：重新编译主程序（让「关于」窗口的版本/更新时间与当前 `VERSION` 一致）→ 编译卸载器 →
+组装 `payload`（主程序 + 内核 + geodata + 卸载器）→ 压成 zip →
 用 `/resource:payload.zip,payload` 编进安装器 → 得到单文件 exe。
 
 安装器在运行时用 `ZipArchive` 直接从内嵌资源流解压，不落临时文件。
@@ -75,7 +77,7 @@ Get-Content "$env:LOCALAPPDATA\ClashKit\selftest.log"
 | `--import-file <path> [name]` | 从文件导入 |
 | `--update <file>` | 更新指定订阅 |
 | `--checkupdate` | 按设置检查一次（退出码 2 = 未执行/跳过） |
-| `--screenshot <png> [test|stopped]` | 渲染界面存图（调试） |
+| `--screenshot <png> [test|stopped|close|import|direct|about]` | 渲染界面存图（调试） |
 | `--watch <pid>` | 看门狗（主程序自动拉起） |
 
 ## 6. 版本与发布

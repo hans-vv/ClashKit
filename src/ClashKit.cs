@@ -749,6 +749,20 @@ namespace ClashKit
 
         public static string FilePath { get { return Paths.DirectDomains; } }
 
+        // 整理输入：每行去掉首尾空白，丢弃空行，保留一行一条（CRLF）。
+        public static string NormalizeText(string text)
+        {
+            string[] lines = (text ?? "").Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+            List<string> kept = new List<string>();
+            foreach (string raw in lines)
+            {
+                string line = (raw ?? "").Trim();
+                if (line.Length == 0) continue;
+                kept.Add(line);
+            }
+            return string.Join("\r\n", kept.ToArray());
+        }
+
         // 读取文件里有效的规则（不含 "- " 前缀）；invalid 返回无法识别的行
         public static List<string> LoadRules(out List<string> invalid)
         {
@@ -841,13 +855,16 @@ namespace ClashKit
         // 校验并保存；返回 null 表示成功，否则是给用户看的错误说明
         public static string Save(string text)
         {
-            string[] lines = (text ?? "").Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+            string normalized = NormalizeText(text);
+            string[] lines = normalized.Length == 0
+                ? new string[0]
+                : normalized.Split(new string[] { "\r\n" }, StringSplitOptions.None);
             List<string> bad = new List<string>();
             int n = 0;
             for (int i = 0; i < lines.Length; i++)
             {
-                string line = lines[i].Trim();
-                if (line.Length == 0 || line.StartsWith("#")) continue;
+                string line = lines[i];
+                if (line.StartsWith("#")) continue;
                 if (ToRule(line) == null) bad.Add("第 " + (i + 1) + " 行：" + line);
                 else n++;
             }
@@ -858,7 +875,7 @@ namespace ClashKit
             try
             {
                 Paths.Ensure();
-                File.WriteAllText(FilePath, (text ?? "").TrimEnd() + "\r\n", new UTF8Encoding(false));
+                File.WriteAllText(FilePath, normalized.Length == 0 ? "" : normalized + "\r\n", new UTF8Encoding(false));
                 Log.Write("直连域名已保存：" + n + " 条");
                 return null;
             }
@@ -1328,6 +1345,459 @@ namespace ClashKit
                 if (ClashApi.Select(kv.Key, kv.Value)) ok++;
             }
             Log.Write("分组选择同步完成：" + ok + "/" + sel.Count);
+        }
+    }
+
+    // ================================================================== 离线节点
+
+    // 不启动内核时直接从当前订阅读取 proxy-groups / proxies，把分组和节点名称提供给界面预览。
+    internal class OfflineCatalog
+    {
+        public readonly List<string> Groups = new List<string>();
+        private readonly Dictionary<string, List<string>> _members = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+
+        // 取某个分组的成员名称；分组不存在时返回空列表。
+        public List<string> GetMembers(string group)
+        {
+            List<string> list;
+            if (group != null && _members.TryGetValue(group, out list))
+            {
+                return new List<string>(list);
+            }
+            return new List<string>();
+        }
+
+        // 读取当前生效的订阅（ClashKit 导入优先，否则回退 CFW）并解析。
+        public static OfflineCatalog LoadCurrent()
+        {
+            string profile = ProfileStore.ActiveProfile();
+            if (string.IsNullOrEmpty(profile))
+            {
+                profile = ConfigBuilder.PickProfile();
+            }
+            if (string.IsNullOrEmpty(profile) || !File.Exists(profile))
+            {
+                return null;
+            }
+            try
+            {
+                return Parse(File.ReadAllLines(profile, Encoding.UTF8));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // 解析订阅文本里的 proxy-groups 成员；没有分组时用 proxies 生成一个 GLOBAL 分组。
+        public static OfflineCatalog Parse(string[] lines)
+        {
+            OfflineCatalog result = new OfflineCatalog();
+            int groupsStart, groupsEnd, proxiesStart, proxiesEnd;
+            bool hasGroups = FindTopLevelBlock(lines, "proxy-groups", out groupsStart, out groupsEnd);
+            bool hasProxies = FindTopLevelBlock(lines, "proxies", out proxiesStart, out proxiesEnd);
+            if (hasGroups)
+            {
+                result.ReadGroups(lines, groupsStart, groupsEnd);
+            }
+            if (result.Groups.Count == 0 && hasProxies)
+            {
+                List<string> proxyNames = ReadProxyNames(lines, proxiesStart, proxiesEnd);
+                if (proxyNames.Count > 0)
+                {
+                    result.Groups.Add("GLOBAL");
+                    result._members["GLOBAL"] = proxyNames;
+                }
+            }
+            return result;
+        }
+
+        // 读取一个分组块里的每个列表项，保留列表项下的原始缩进行。
+        private void ReadGroups(string[] lines, int start, int end)
+        {
+            foreach (List<string> item in ReadItems(lines, start, end))
+            {
+                string first = FirstContent(item);
+                string flowName;
+                if (first != null && TryGetFlowName(first, out flowName))
+                {
+                    AddGroup(flowName, ReadFlowProxies(first));
+                    continue;
+                }
+
+                string name = null;
+                List<string> members = new List<string>();
+                for (int i = 0; i < item.Count; i++)
+                {
+                    string t = item[i].Trim();
+                    if (t.Length == 0 || t.StartsWith("#", StringComparison.Ordinal)) continue;
+                    if (name == null && t.StartsWith("name:", StringComparison.Ordinal))
+                    {
+                        name = ParseScalar(t.Substring(5));
+                        continue;
+                    }
+                    if (!t.StartsWith("proxies:", StringComparison.Ordinal)) continue;
+
+                    string rest = t.Substring(8).Trim();
+                    if (rest.StartsWith("[", StringComparison.Ordinal))
+                    {
+                        members.AddRange(ParseFlowList(rest));
+                    }
+                    else if (rest.Length == 0)
+                    {
+                        for (int j = i + 1; j < item.Count; j++)
+                        {
+                            string nt = item[j].Trim();
+                            if (nt.Length == 0 || nt.StartsWith("#", StringComparison.Ordinal)) continue;
+                            if (!nt.StartsWith("- ", StringComparison.Ordinal)) break;
+                            string value = ParseScalar(nt.Substring(2));
+                            if (value.Length > 0) members.Add(value);
+                        }
+                    }
+                }
+                AddGroup(name, members);
+            }
+        }
+
+        // 读取 proxies 块里的名称（兼容块状映射和订阅常用的单行 JSON 写法）。
+        private static List<string> ReadProxyNames(string[] lines, int start, int end)
+        {
+            List<string> names = new List<string>();
+            foreach (List<string> item in ReadItems(lines, start, end))
+            {
+                string first = FirstContent(item);
+                string flowName;
+                if (first != null && TryGetFlowName(first, out flowName))
+                {
+                    names.Add(flowName);
+                    continue;
+                }
+                for (int i = 0; i < item.Count; i++)
+                {
+                    string t = item[i].Trim();
+                    if (t.StartsWith("name:", StringComparison.Ordinal))
+                    {
+                        string value = ParseScalar(t.Substring(5));
+                        if (value.Length > 0) names.Add(value);
+                        break;
+                    }
+                }
+            }
+            return names;
+        }
+
+        // 找到顶层 `key:` 块的起止行；只处理块状写法，行内列表/映射不作为块。
+        private static bool FindTopLevelBlock(string[] lines, string key, out int start, out int end)
+        {
+            start = end = -1;
+            string marker = key + ":";
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string raw = lines[i];
+                if (raw.Length == 0 || char.IsWhiteSpace(raw[0])) continue;
+                if (!raw.StartsWith(marker, StringComparison.Ordinal)) continue;
+                string rest = raw.Substring(marker.Length).Trim();
+                if (rest.Length > 0 && !rest.StartsWith("#", StringComparison.Ordinal)) continue;
+
+                int j = i + 1;
+                while (j < lines.Length)
+                {
+                    string l = lines[j];
+                    string t = l.Trim();
+                    if (t.Length == 0 || t.StartsWith("#", StringComparison.Ordinal))
+                    {
+                        j++;
+                        continue;
+                    }
+                    if (!char.IsWhiteSpace(l[0]))
+                    {
+                        if (t == "---" || t == "...") break;
+                        if (!t.StartsWith("-", StringComparison.Ordinal)) break;
+                    }
+                    j++;
+                }
+                start = i + 1;
+                end = j - 1;
+                return true;
+            }
+            return false;
+        }
+
+        // 把块里的 YAML 列表按顶层列表项拆开；每个列表项保留原始后续行。
+        private static List<List<string>> ReadItems(string[] lines, int start, int end)
+        {
+            List<List<string>> items = new List<List<string>>();
+            int listIndent = -1;
+            List<string> current = null;
+            for (int i = start; i <= end; i++)
+            {
+                string raw = lines[i];
+                string trimmed = raw.Trim();
+                if (trimmed.Length == 0 || trimmed.StartsWith("#", StringComparison.Ordinal))
+                {
+                    if (current != null) current.Add(raw);
+                    continue;
+                }
+                int indent = 0;
+                while (indent < raw.Length && raw[indent] == ' ') indent++;
+                bool isDash = trimmed == "-" || trimmed.StartsWith("- ", StringComparison.Ordinal);
+                if (listIndent < 0)
+                {
+                    if (!isDash) continue;
+                    listIndent = indent;
+                }
+                if (indent == listIndent && isDash)
+                {
+                    current = new List<string>();
+                    items.Add(current);
+                    current.Add(trimmed == "-" ? "" : trimmed.Substring(2));
+                }
+                else if (current != null)
+                {
+                    current.Add(raw);
+                }
+            }
+            return items;
+        }
+
+        // 返回列表项里的第一个有内容的行。
+        private static string FirstContent(List<string> item)
+        {
+            foreach (string raw in item)
+            {
+                string t = raw.Trim();
+                if (t.Length > 0 && !t.StartsWith("#", StringComparison.Ordinal)) return t;
+            }
+            return null;
+        }
+
+        // 把单行/多行折叠映射里的第一个 name 字段取出来。
+        private static bool TryGetFlowName(string text, out string name)
+        {
+            name = null;
+            string s = (text ?? "").Trim();
+            if (!s.StartsWith("{", StringComparison.Ordinal)) return false;
+            string inner = StripOuter(s, '{', '}');
+            foreach (string field in SplitFlowFields(inner))
+            {
+                int colon = FindColon(field);
+                if (colon < 0) continue;
+                if (!string.Equals(ParseScalar(field.Substring(0, colon)), "name", StringComparison.OrdinalIgnoreCase)) continue;
+                name = ParseScalar(field.Substring(colon + 1));
+                return name.Length > 0;
+            }
+            return false;
+        }
+
+        // 取折叠映射里 `proxies: [...]` 的值。
+        private static List<string> ReadFlowProxies(string text)
+        {
+            List<string> list = new List<string>();
+            string s = (text ?? "").Trim();
+            if (!s.StartsWith("{", StringComparison.Ordinal)) return list;
+            foreach (string field in SplitFlowFields(StripOuter(s, '{', '}')))
+            {
+                int colon = FindColon(field);
+                if (colon < 0) continue;
+                if (!string.Equals(ParseScalar(field.Substring(0, colon)), "proxies", StringComparison.OrdinalIgnoreCase)) continue;
+                list.AddRange(ParseFlowList(field.Substring(colon + 1)));
+                break;
+            }
+            return list;
+        }
+
+        // 去掉外层括号（只接受成对括号）。
+        private static string StripOuter(string s, char left, char right)
+        {
+            string t = (s ?? "").Trim();
+            if (t.Length >= 2 && t[0] == left && t[t.Length - 1] == right)
+            {
+                return t.Substring(1, t.Length - 2);
+            }
+            return t;
+        }
+
+        // 解析 `[a, b, c]` 这种行内列表。
+        private static List<string> ParseFlowList(string input)
+        {
+            List<string> list = new List<string>();
+            string s = (input ?? "").Trim();
+            int start = s.IndexOf('[');
+            int end = s.LastIndexOf(']');
+            if (start < 0 || end <= start) return list;
+            foreach (string part in SplitFlowFields(s.Substring(start + 1, end - start - 1)))
+            {
+                string value = ParseScalar(part.Trim());
+                if (value.Length > 0) list.Add(value);
+            }
+            return list;
+        }
+
+        // 按顶层逗号拆折叠集合，保留引号内的逗号与嵌套括号。
+        private static List<string> SplitFlowFields(string s)
+        {
+            List<string> fields = new List<string>();
+            StringBuilder cur = new StringBuilder();
+            bool inSingle = false;
+            bool inDouble = false;
+            int depth = 0;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (inSingle)
+                {
+                    cur.Append(c);
+                    if (c == '\'')
+                    {
+                        if (i + 1 < s.Length && s[i + 1] == '\'')
+                        {
+                            cur.Append(s[++i]);
+                        }
+                        else
+                        {
+                            inSingle = false;
+                        }
+                    }
+                    continue;
+                }
+                if (inDouble)
+                {
+                    cur.Append(c);
+                    if (c == '\\' && i + 1 < s.Length)
+                    {
+                        cur.Append(s[++i]);
+                    }
+                    else if (c == '"')
+                    {
+                        inDouble = false;
+                    }
+                    continue;
+                }
+                if (c == '\'')
+                {
+                    inSingle = true;
+                    cur.Append(c);
+                    continue;
+                }
+                if (c == '"')
+                {
+                    inDouble = true;
+                    cur.Append(c);
+                    continue;
+                }
+                if (c == '[' || c == '{') depth++;
+                else if ((c == ']' || c == '}') && depth > 0) depth--;
+                if (c == ',' && depth == 0)
+                {
+                    fields.Add(cur.ToString());
+                    cur.Length = 0;
+                    continue;
+                }
+                cur.Append(c);
+            }
+            if (cur.Length > 0) fields.Add(cur.ToString());
+            return fields;
+        }
+
+        // 找字段名和值之间的冒号，跳过引号内的冒号。
+        private static int FindColon(string s)
+        {
+            bool inSingle = false;
+            bool inDouble = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (inSingle)
+                {
+                    if (c == '\'')
+                    {
+                        if (i + 1 < s.Length && s[i + 1] == '\'') i++;
+                        else inSingle = false;
+                    }
+                    continue;
+                }
+                if (inDouble)
+                {
+                    if (c == '\\') i++;
+                    else if (c == '"') inDouble = false;
+                    continue;
+                }
+                if (c == '\'') inSingle = true;
+                else if (c == '"') inDouble = true;
+                else if (c == ':') return i;
+            }
+            return -1;
+        }
+
+        // 解析一个 YAML 标量：支持单/双引号、转义以及去掉行尾注释。
+        private static string ParseScalar(string input)
+        {
+            string s = (input ?? "").Trim();
+            if (s.Length == 0) return "";
+            char q = s[0];
+            if (q == '\'' || q == '"')
+            {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 1; i < s.Length; i++)
+                {
+                    char c = s[i];
+                    if (q == '\'')
+                    {
+                        if (c == '\'')
+                        {
+                            if (i + 1 < s.Length && s[i + 1] == '\'')
+                            {
+                                sb.Append('\'');
+                                i++;
+                                continue;
+                            }
+                            return sb.ToString();
+                        }
+                        sb.Append(c);
+                        continue;
+                    }
+                    if (c == '\\' && i + 1 < s.Length)
+                    {
+                        char n = s[++i];
+                        if (n == 'n') sb.Append('\n');
+                        else if (n == 'r') sb.Append('\r');
+                        else if (n == 't') sb.Append('\t');
+                        else if (n == 'u' && i + 4 < s.Length)
+                        {
+                            int code;
+                            if (int.TryParse(s.Substring(i + 1, 4), System.Globalization.NumberStyles.HexNumber,
+                                    System.Globalization.CultureInfo.InvariantCulture, out code))
+                            {
+                                sb.Append((char)code);
+                                i += 4;
+                            }
+                            else
+                            {
+                                sb.Append('u');
+                            }
+                        }
+                        else
+                        {
+                            sb.Append(n);
+                        }
+                        continue;
+                    }
+                    if (c == '"') return sb.ToString();
+                    sb.Append(c);
+                }
+                return sb.ToString();
+            }
+            int hash = s.IndexOf(" #", StringComparison.Ordinal);
+            if (hash >= 0) s = s.Substring(0, hash);
+            return s.Trim();
+        }
+
+        // 加入一个分组；重名时只更新成员，不重复添加下拉项。
+        private void AddGroup(string name, List<string> members)
+        {
+            if (string.IsNullOrEmpty(name)) return;
+            if (!_members.ContainsKey(name)) Groups.Add(name);
+            _members[name] = members;
         }
     }
 
@@ -2054,6 +2524,9 @@ namespace ClashKit
         private long _lastUp, _lastDown;
         private DateTime _lastSample = DateTime.MinValue;
         private bool _refreshingNodes;
+        private bool _groupsFromApi;
+        private bool _offlineLoaded;
+        private OfflineCatalog _offlineCatalog;
         private bool _updatingMode;
         private bool _testing;
         private int _lastLogLines = -1;
@@ -2112,9 +2585,17 @@ namespace ClashKit
             _lblStatus = MakeLabel("已停止", 26, 4, 230, 20, new Font("Microsoft YaHei UI", 9f), TextSub);
             _pill.Controls.Add(_lblStatus);
 
-            _lblAddr = MakeLabel("", 430, 50, 170, 22, new Font("Consolas", 9f), TextSub);
+            _lblAddr = MakeLabel("", 370, 50, 160, 22, new Font("Consolas", 9f), TextSub);
             _lblAddr.TextAlign = ContentAlignment.MiddleRight;
             header.Controls.Add(_lblAddr);
+
+            Button btnAbout = MakeButton("关于", 544, 24, 56, 32, Color.FromArgb(244, 246, 249), TextSub, delegate
+            {
+                _ctx.ShowAbout();
+            });
+            btnAbout.FlatAppearance.BorderSize = 1;
+            btnAbout.FlatAppearance.BorderColor = Line;
+            header.Controls.Add(btnAbout);
 
             Button btnMin = MakeButton("最小化到托盘", 612, 24, 148, 32, Color.FromArgb(244, 246, 249), TextSub, delegate
             {
@@ -2282,7 +2763,7 @@ namespace ClashKit
             _logOpen = Settings.GetInt("LogExpanded", 0) == 1;
             ApplyLogLayout();
 
-            RefreshUi();
+            RefreshNow();
         }
 
         // ---------------------------------------------------------- 日志面板展开/折叠
@@ -2406,6 +2887,9 @@ namespace ClashKit
 
         public void ResetGroups()
         {
+            _groupsFromApi = false;
+            _offlineLoaded = false;
+            _offlineCatalog = null;
             _cmbGroup.Items.Clear();
             _nodes.Clear();
             _delays.Clear();
@@ -2456,26 +2940,24 @@ namespace ClashKit
 
             _cmbMode.Enabled = running;
 
-            _cmbGroup.Enabled = running;
-            _nodeList.Enabled = running;
+            _cmbGroup.Enabled = running || _cmbGroup.Items.Count > 0;
+            _nodeList.Enabled = running || _nodes.Count > 0;
             _btnDelay.Enabled = running && !_testing;
 
-            // 停止状态下不保留旧的节点列表，避免看起来像还在用
-            if (!running)
+            // 从运行态停止后丢掉 API 的实时数据，随后重新从当前订阅读取离线节点
+            if (!running && _groupsFromApi)
             {
-                if (_nodes.Count > 0)
-                {
-                    _nodes.Clear();
-                    _delays.Clear();
-                    _currentNode = null;
-                    _selectedNode = null;
-                    _cmbGroup.Items.Clear();
-                    RebuildNodeList();
-                }
+                _groupsFromApi = false;
+                _offlineLoaded = false;
+                _offlineCatalog = null;
+                _cmbGroup.Items.Clear();
+                _nodes.Clear();
+                _delays.Clear();
+                _currentNode = null;
+                _selectedNode = null;
                 _lblNodeHint.Text = "当前：-";
+                RebuildNodeList();
             }
-
-
         }
 
 
@@ -2544,56 +3026,101 @@ namespace ClashKit
 
         // ---------------------------------------------------------- 节点
 
+        // 确保分组列表就绪：运行时从内核 API 取，停止时从当前订阅离线解析。
         private void RefreshGroupsIfNeeded()
         {
             RefreshMode();
-            if (!_ctx.Core.Running || _refreshingNodes) return;
-            if (_cmbGroup.Items.Count > 0) return;
+            if (_refreshingNodes) return;
+
+            if (_ctx.Core.Running)
+            {
+                if (_groupsFromApi) return;
+                _refreshingNodes = true;
+                try
+                {
+                    List<string> groups = ClashApi.GetGroups();
+                    if (groups.Count == 0) return;
+                    string current = _cmbGroup.SelectedItem as string;
+                    _cmbGroup.Items.Clear();
+                    foreach (string g in groups) _cmbGroup.Items.Add(g);
+                    _groupsFromApi = true;
+                    _cmbGroup.SelectedIndex = PickGroupIndex(current);
+                }
+                catch { }
+                finally { _refreshingNodes = false; }
+                return;
+            }
+
+            if (_offlineLoaded) return;
             _refreshingNodes = true;
             try
             {
-                List<string> groups = ClashApi.GetGroups();
-                if (groups.Count == 0) return;
-
+                _offlineLoaded = true;
+                _offlineCatalog = OfflineCatalog.LoadCurrent();
+                if (_offlineCatalog == null || _offlineCatalog.Groups.Count == 0)
+                {
+                    _cmbGroup.Items.Clear();
+                    RebuildNodeList();
+                    return;
+                }
                 string current = _cmbGroup.SelectedItem as string;
                 _cmbGroup.Items.Clear();
-                foreach (string g in groups) _cmbGroup.Items.Add(g);
-
-                int idx;
-                if (current != null && (idx = _cmbGroup.Items.IndexOf(current)) >= 0)
-                {
-                    // 保持上次选择
-                }
-                else
-                {
-                    idx = _cmbGroup.Items.IndexOf("Proxy");
-                    if (idx < 0) idx = _cmbGroup.Items.IndexOf("GLOBAL");
-                    if (idx < 0) idx = 0;
-                }
-                _cmbGroup.SelectedIndex = idx;
+                foreach (string g in _offlineCatalog.Groups) _cmbGroup.Items.Add(g);
+                _cmbGroup.Enabled = true;
+                _cmbGroup.SelectedIndex = PickGroupIndex(current);
             }
             catch { }
             finally { _refreshingNodes = false; }
         }
 
+        // 分组默认选择：保持上次选择，其次 Proxy / GLOBAL，最后取第一个。
+        private int PickGroupIndex(string current)
+        {
+            int idx;
+            if (current != null && (idx = _cmbGroup.Items.IndexOf(current)) >= 0)
+            {
+                return idx;
+            }
+            idx = _cmbGroup.Items.IndexOf("Proxy");
+            if (idx < 0) idx = _cmbGroup.Items.IndexOf("GLOBAL");
+            if (idx < 0) idx = 0;
+            return idx;
+        }
+
+        // 刷新当前分组的节点：运行时取实时数据，停止时用当前订阅离线预览。
         private void LoadNodes()
         {
-            if (!_ctx.Core.Running) return;
             string group = _cmbGroup.SelectedItem as string;
             if (string.IsNullOrEmpty(group)) return;
 
-            try
+            if (_ctx.Core.Running)
             {
-                _currentNode = ClashApi.GetNow(group);
-                List<string> nodes = ClashApi.GetNodes(group);
-                _nodes.Clear();
-                _nodes.AddRange(nodes);
-                _delays.Clear();
-                _selectedNode = _currentNode;
-                _lblNodeHint.Text = "当前：" + (_currentNode ?? "-") + "　·　双击节点可直接启用";
-                RebuildNodeList();
+                try
+                {
+                    _currentNode = ClashApi.GetNow(group);
+                    List<string> nodes = ClashApi.GetNodes(group);
+                    _nodes.Clear();
+                    _nodes.AddRange(nodes);
+                    _delays.Clear();
+                    _selectedNode = _currentNode;
+                    _lblNodeHint.Text = "当前：" + (_currentNode ?? "-") + "　·　双击节点可直接启用";
+                    RebuildNodeList();
+                }
+                catch { }
+                return;
             }
-            catch { }
+
+            List<string> offline = _offlineCatalog == null ? new List<string>() : _offlineCatalog.GetMembers(group);
+            _nodes.Clear();
+            _nodes.AddRange(offline);
+            _delays.Clear();
+            _currentNode = null;
+            _selectedNode = null;
+            _lblNodeHint.Text = _nodes.Count > 0
+                ? "未启动代理　·　显示配置中的 " + _nodes.Count + " 个节点（启动后可启用/测速）"
+                : "未启动代理　·　该分组没有可显示的节点";
+            _nodeList.Enabled = _nodes.Count > 0;
+            RebuildNodeList();
         }
 
         // 节点列表：每行 = 名称 + 延迟 + 「启用」按钮
@@ -2616,7 +3143,9 @@ namespace ClashKit
             if (_nodes.Count == 0)
             {
                 Label empty = new Label();
-                empty.Text = _ctx.Core.Running ? "这个分组暂无节点" : "点「启动代理」后显示节点";
+                empty.Text = (_ctx.Core.Running || _cmbGroup.Items.Count > 0)
+                    ? "这个分组暂无节点"
+                    : "导入订阅后这里会显示节点";
                 empty.Font = new Font("Microsoft YaHei UI", 9.5f);
                 empty.ForeColor = Color.FromArgb(185, 192, 201);
                 empty.TextAlign = ContentAlignment.MiddleCenter;
@@ -3409,7 +3938,7 @@ namespace ClashKit
         {
             _ctx = ctx;
             Text = "不走代理的域名";
-            ClientSize = new Size(560, 560);
+            ClientSize = new Size(560, 656);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -3448,17 +3977,22 @@ namespace ClashKit
             header.Controls.Add(sub);
 
             Label hint = new Label();
-            hint.Text = "每行一条：example.com（含子域）· =a.com（精确）· *.a.com（通配）· keyword（模糊）· 1.2.3.4/24（IP 段）\r\n" +
+            hint.Text = "每行一条规则（自动去掉首尾空格和空行）：\r\n" +
+                        "  example.com       含子域的域名 → DOMAIN-SUFFIX\r\n" +
+                        "  =a.com            精确匹配 → DOMAIN\r\n" +
+                        "  *.a.com           通配写法 → DOMAIN-SUFFIX\r\n" +
+                        "  keyword           按关键字匹配 → DOMAIN-KEYWORD\r\n" +
+                        "  1.2.3.4/24        IP 段直连 → IP-CIDR\r\n" +
                         "# 开头是注释；保存后立即重新生成配置并热重载内核";
             hint.Font = new Font("Microsoft YaHei UI", 8.5f);
             hint.ForeColor = TextSub;
-            hint.Location = new Point(22, 88);
-            hint.Size = new Size(516, 48);
+            hint.Location = new Point(22, 86);
+            hint.Size = new Size(516, 140);
             Controls.Add(hint);
 
             _txt = new TextBox();
-            _txt.Location = new Point(22, 140);
-            _txt.Size = new Size(516, 294);
+            _txt.Location = new Point(22, 232);
+            _txt.Size = new Size(516, 300);
             _txt.Multiline = true;
             _txt.ScrollBars = ScrollBars.Vertical;
             _txt.AcceptsReturn = true;
@@ -3467,13 +4001,14 @@ namespace ClashKit
             try
             {
                 if (File.Exists(DirectRules.FilePath))
-                    _txt.Text = File.ReadAllText(DirectRules.FilePath, Encoding.UTF8).Replace("\r\n", "\n");
+                    _txt.Text = DirectRules.NormalizeText(File.ReadAllText(DirectRules.FilePath, Encoding.UTF8));
             }
             catch { }
+            _txt.Leave += delegate { NormalizeInput(); };
             Controls.Add(_txt);
 
             _lblStatus = new Label();
-            _lblStatus.Location = new Point(22, 444);
+            _lblStatus.Location = new Point(22, 538);
             _lblStatus.Size = new Size(516, 52);
             _lblStatus.Font = new Font("Microsoft YaHei UI", 8.5f);
             _lblStatus.ForeColor = TextSub;
@@ -3481,7 +4016,7 @@ namespace ClashKit
 
             Button btnSave = new Button();
             btnSave.Text = "保存并应用";
-            btnSave.Location = new Point(22, 504);
+            btnSave.Location = new Point(22, 600);
             btnSave.Size = new Size(200, 38);
             btnSave.FlatStyle = FlatStyle.Flat;
             btnSave.FlatAppearance.BorderSize = 0;
@@ -3497,7 +4032,7 @@ namespace ClashKit
 
             Button btnCancel = new Button();
             btnCancel.Text = "取消";
-            btnCancel.Location = new Point(338, 504);
+            btnCancel.Location = new Point(338, 600);
             btnCancel.Size = new Size(200, 38);
             btnCancel.FlatStyle = FlatStyle.Flat;
             btnCancel.FlatAppearance.BorderSize = 1;
@@ -3519,15 +4054,27 @@ namespace ClashKit
             ActiveControl = null;
         }
 
-        internal void SetTextForShot(string s) { _txt.Text = s; }
+        internal void SetTextForShot(string s) { _txt.Text = DirectRules.NormalizeText(s); }
         internal void SetStatusForShot(string s, bool ok)
         {
             _lblStatus.ForeColor = ok ? Accent : Danger;
             _lblStatus.Text = s;
         }
 
+        // 整理输入框：每行去掉首尾空白，自动删除空行。
+        private void NormalizeInput()
+        {
+            string normalized = DirectRules.NormalizeText(_txt.Text);
+            if (_txt.Text != normalized)
+            {
+                _txt.Text = normalized;
+            }
+        }
+
+        // 校验并保存直连域名；应用成功后关闭窗口，失败时留在窗口内显示原因。
         private void Save()
         {
+            NormalizeInput();
             string err = DirectRules.Save(_txt.Text);
             if (err != null)
             {
@@ -3564,6 +4111,10 @@ namespace ClashKit
                 _lblStatus.ForeColor = Accent;
                 _lblStatus.Text = "已保存，下次启动代理时生效。";
             }
+
+            // 保存并应用成功后自动关闭窗口；校验失败/生成配置失败的分支已在上面直接 return。
+            DialogResult = DialogResult.OK;
+            Close();
         }
     }
 
@@ -3774,6 +4325,195 @@ namespace ClashKit
         }
     }
 
+    // ================================================================== 关于
+
+    // 「关于 ClashKit」窗口：展示软件名称、版本、更新时间、来源地址和数据目录。
+    internal class AboutForm : Form
+    {
+        private static readonly Color TextMain = Color.FromArgb(33, 37, 41);
+        private static readonly Color TextSub = Color.FromArgb(110, 118, 129);
+        private static readonly Color Line = Color.FromArgb(226, 230, 235);
+        private static readonly Color Accent = Color.FromArgb(46, 160, 67);
+        private static readonly Color LinkBlue = Color.FromArgb(48, 120, 210);
+
+        private readonly Label _lblStatus;
+
+        public AboutForm()
+        {
+            Text = "关于 ClashKit";
+            ClientSize = new Size(560, 420);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            BackColor = Color.White;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            try { Icon = KitContext.MakeIcon(); } catch { }
+
+            Label title = new Label();
+            title.Text = AppInfo.Name;
+            title.Font = new Font("Microsoft YaHei UI", 17f, FontStyle.Bold);
+            title.ForeColor = TextMain;
+            title.Location = new Point(24, 18);
+            title.Size = new Size(300, 34);
+            Controls.Add(title);
+
+            Label versionTag = new Label();
+            versionTag.Text = "v" + AppInfo.Version;
+            versionTag.Font = new Font("Consolas", 11f, FontStyle.Bold);
+            versionTag.ForeColor = TextSub;
+            versionTag.TextAlign = ContentAlignment.MiddleRight;
+            versionTag.Location = new Point(390, 22);
+            versionTag.Size = new Size(146, 26);
+            Controls.Add(versionTag);
+
+            Label sub = new Label();
+            sub.Text = "Clash / Mihomo 客户端 · 系统代理生命周期管理";
+            sub.ForeColor = TextSub;
+            sub.Location = new Point(26, 53);
+            sub.Size = new Size(510, 22);
+            Controls.Add(sub);
+
+            Panel line = new Panel();
+            line.Location = new Point(24, 84);
+            line.Size = new Size(512, 1);
+            line.BackColor = Line;
+            Controls.Add(line);
+
+            int y = 102;
+            AddRow("软件名称", AppInfo.Name, ref y);
+            AddRow("当前版本", "v" + AppInfo.Version, ref y);
+            AddRow("更新时间", AppInfo.UpdateTime, ref y);
+            AddRow("维护者", AppInfo.Author, ref y);
+            AddLink("软件来源", AppInfo.SourceUrl, ref y);
+            AddLink("发布页面", AppInfo.ReleasesUrl, ref y);
+            AddRow("数据目录", Paths.BaseDir, ref y);
+
+            _lblStatus = new Label();
+            _lblStatus.Text = "「更新时间」为当前程序包的构建时间。";
+            _lblStatus.ForeColor = TextSub;
+            _lblStatus.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _lblStatus.Location = new Point(26, 312);
+            _lblStatus.Size = new Size(510, 22);
+            Controls.Add(_lblStatus);
+
+            Button btnFolder = MakeFlat("打开数据目录", 24, 360, 136, 38, Color.FromArgb(244, 246, 249), TextMain, false);
+            btnFolder.Click += delegate
+            {
+                try { Process.Start("explorer.exe", Paths.BaseDir); } catch { }
+            };
+            Controls.Add(btnFolder);
+
+            Button btnCopy = MakeFlat("复制版本信息", 170, 360, 130, 38, Color.FromArgb(244, 246, 249), TextMain, false);
+            btnCopy.Click += delegate
+            {
+                try
+                {
+                    Clipboard.SetText(BuildInfoText());
+                    _lblStatus.ForeColor = Accent;
+                    _lblStatus.Text = "已复制版本信息到剪贴板。";
+                }
+                catch (Exception ex)
+                {
+                    _lblStatus.ForeColor = TextSub;
+                    _lblStatus.Text = "复制失败：" + ex.Message;
+                }
+            };
+            Controls.Add(btnCopy);
+
+            Button btnClose = MakeFlat("关闭", 434, 360, 102, 38, Accent, Color.White, true);
+            btnClose.Click += delegate { DialogResult = DialogResult.OK; Close(); };
+            Controls.Add(btnClose);
+            AcceptButton = btnClose;
+            CancelButton = btnClose;
+        }
+
+        // 添加一行“字段名 + 字段值”的只读信息。
+        private void AddRow(string name, string value, ref int y)
+        {
+            Label key = new Label();
+            key.Text = name;
+            key.ForeColor = TextSub;
+            key.Location = new Point(26, y);
+            key.Size = new Size(88, 22);
+            Controls.Add(key);
+
+            Label val = new Label();
+            val.Text = value;
+            val.ForeColor = TextMain;
+            val.Location = new Point(122, y);
+            val.Size = new Size(410, 22);
+            val.AutoEllipsis = true;
+            Controls.Add(val);
+            y += 30;
+        }
+
+        // 添加一行可点击的地址。
+        private void AddLink(string name, string url, ref int y)
+        {
+            Label key = new Label();
+            key.Text = name;
+            key.ForeColor = TextSub;
+            key.Location = new Point(26, y);
+            key.Size = new Size(88, 22);
+            Controls.Add(key);
+
+            LinkLabel link = new LinkLabel();
+            link.Text = url;
+            link.Location = new Point(122, y);
+            link.Size = new Size(410, 22);
+            link.LinkColor = LinkBlue;
+            link.ActiveLinkColor = Color.FromArgb(24, 85, 170);
+            link.VisitedLinkColor = LinkBlue;
+            link.LinkBehavior = LinkBehavior.HoverUnderline;
+            link.LinkArea = new LinkArea(0, url.Length);
+            link.LinkClicked += delegate
+            {
+                try { Process.Start(url); }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("无法打开链接：\r\n" + ex.Message, "ClashKit",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            };
+            Controls.Add(link);
+            y += 30;
+        }
+
+        // 拼出供剪贴板复制的版本与来源信息。
+        private static string BuildInfoText()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("软件名称：" + AppInfo.Name);
+            sb.AppendLine("当前版本：v" + AppInfo.Version);
+            sb.AppendLine("更新时间：" + AppInfo.UpdateTime);
+            sb.AppendLine("维护者：" + AppInfo.Author);
+            sb.AppendLine("软件来源：" + AppInfo.SourceUrl);
+            sb.AppendLine("发布页面：" + AppInfo.ReleasesUrl);
+            sb.AppendLine("数据目录：" + Paths.BaseDir);
+            return sb.ToString();
+        }
+
+        // 生成与对话框现有按钮风格一致的扁平按钮。
+        private static Button MakeFlat(string text, int x, int y, int w, int h, Color bg, Color fg, bool solid)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.Location = new Point(x, y);
+            b.Size = new Size(w, h);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = solid ? 0 : 1;
+            b.FlatAppearance.BorderColor = Line;
+            b.BackColor = bg;
+            b.ForeColor = fg;
+            if (solid) b.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            b.Cursor = Cursors.Hand;
+            b.UseVisualStyleBackColor = false;
+            return b;
+        }
+    }
+
     // ================================================================== 上下文
 
     internal class KitContext : ApplicationContext
@@ -3823,6 +4563,7 @@ namespace ClashKit
             _miStartOnLaunch.Checked = Settings.GetInt("StartProxyOnLaunch", 0) == 1;
             menu.Items.Add(_miStartOnLaunch);
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("关于 ClashKit", null, delegate { ShowAbout(); }));
             menu.Items.Add(new ToolStripMenuItem("退出", null, delegate { ExitApp(); }));
             menu.Opening += delegate
             {
@@ -3992,6 +4733,15 @@ namespace ClashKit
             if (_form.WindowState == FormWindowState.Minimized) _form.WindowState = FormWindowState.Normal;
             _form.Activate();
             _form.RefreshNow();
+        }
+
+        // 打开「关于」窗口，显示软件名称、版本、更新时间、来源地址与数据目录。
+        public void ShowAbout()
+        {
+            using (AboutForm dlg = new AboutForm())
+            {
+                dlg.ShowDialog(_form);
+            }
         }
 
         // 关闭窗口：按设置放后台 / 退出，或弹框询问
@@ -4618,6 +5368,43 @@ namespace ClashKit
                         Environment.Exit(0);
                         return;
                     }
+                    // 只渲染「关于」对话框：--screenshot <png> about
+                    if (args.Length >= 3 && args[2] == "about")
+                    {
+                        string shotPath = args[1];
+                        AboutForm dlg = new AboutForm();
+                        dlg.Shown += delegate
+                        {
+                            DateTime t0 = DateTime.Now;
+                            System.Windows.Forms.Timer tm = new System.Windows.Forms.Timer();
+                            tm.Interval = 700;
+                            tm.Tick += delegate
+                            {
+                                if ((DateTime.Now - t0).TotalMilliseconds < 1100) return;
+                                tm.Stop();
+                                try
+                                {
+                                    dlg.TopMost = true;
+                                    dlg.Activate();
+                                    dlg.ActiveControl = null;
+                                    Application.DoEvents();
+                                    Thread.Sleep(300);
+                                    SaveShot(dlg, shotPath);
+                                    Log.Write("截图已保存 " + shotPath);
+                                }
+                                catch (Exception ex)
+                                {
+                                    try { File.WriteAllText(shotPath + ".err.txt", ex.ToString()); } catch { }
+                                }
+                                dlg.Close();
+                            };
+                            tm.Start();
+                        };
+                        Application.Run(dlg);
+                        Environment.Exit(0);
+                        return;
+                    }
+
                     // 只渲染「导入订阅」对话框：--screenshot <png> import
                     if (args.Length >= 3 && args[2] == "import")
                     {
